@@ -1,0 +1,25 @@
+# Maintainer: redsoap-blip <339205663+redsoap-blip@users.noreply.github.com>
+pkgname=github-mirror-dl
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Route makepkg/paru GitHub downloads through a mirror, with automatic direct fallback'
+arch=('any')
+url='https://github.com/'
+license=('MIT')
+depends=('curl')
+install="${pkgname}.install"
+source=('github-mirror-dl'
+        '10-github-mirror.conf'
+        'README.md'
+        'LICENSE')
+sha256sums=('SKIP'
+            'SKIP'
+            'SKIP'
+            'SKIP')
+
+package() {
+    install -Dm755 "${srcdir}/github-mirror-dl" "${pkgdir}/usr/bin/github-mirror-dl"
+    install -Dm644 "${srcdir}/10-github-mirror.conf" "${pkgdir}/etc/makepkg.conf.d/10-github-mirror.conf"
+    install -Dm644 "${srcdir}/README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+    install -Dm644 "${srcdir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+}

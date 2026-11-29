@@ -1,0 +1,23 @@
+post_install() {
+    cat <<'EOF'
+==> github-mirror-dl 已安装
+    - 包装脚本: /usr/bin/github-mirror-dl
+    - 全局配置: /etc/makepkg.conf.d/10-github-mirror.conf
+    - /etc/makepkg.conf 未被修改（makepkg 会自动加载上面的 drop-in）
+    - 对所有用户的 paru/makepkg 构建生效，无需重启或重新登录
+    - 自定义镜像: 在环境中设置 GITHUB_MIRROR（空格分隔多个前缀）
+    - 卸载: pacman -R github-mirror-dl
+EOF
+}
+
+post_upgrade() {
+    post_install
+}
+
+pre_remove() {
+    cat <<'EOF'
+==> 正在移除 github-mirror-dl
+    - 将删除 /usr/bin/github-mirror-dl 与 /etc/makepkg.conf.d/10-github-mirror.conf
+    - /etc/makepkg.conf 保持原样，makepkg 自动回到直连 GitHub
+EOF
+}

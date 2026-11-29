@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# github-mirror-dl — makepkg DLAGENT 包装器
+#
+# 让 makepkg / paru 构建时对 GitHub 的下载走镜像，镜像不可用时自动回退直连。
+# 只影响 makepkg 发起的下载；不修改全局 git 配置，交互式 pull/push 不受影响。
+#
+# 用法（由 makepkg 按 DLAGENTS 调用）:
+#   github-mirror-dl <输出文件> <URL>
+#
+# 环境变量:
+#   GITHUB_MIRROR   镜像前缀，空格分隔可写多个（按顺序尝试）
+#                   默认 https://gh-proxy.com/
+set -u
+
+out=${1:-}
+url=${2:-}
+if [[ -z $out || -z $url ]]; then
+    printf 'usage: github-mirror-dl <output> <url>\n' >&2
+    exit 2
+fi
+
+MIRRORS=${GITHUB_MIRROR:-https://gh-proxy.com/}
+
+# 仅这些域名走镜像，其余原样直连
+GH_HOST_RE='^(github\.com|codeload\.github\.com|raw\.githubusercontent\.com|release-assets\.githubusercontent\.com|objects\.githubusercontent\.com|gist\.github\.com|gist\.githubusercontent\.com)$'
+
+CURL=(/usr/bin/curl -g -fL --connect-timeout 15 --retry 3 --retry-delay 3)
+# 镜像试用：低于 10KB/s 持续 30 秒即判为失效
+MIRROR_LIMITS=(--speed-limit 10240 --speed-time 30)
+
+log() { printf '  -> %s\n' "$*" >&2; }
+
+host=""
+[[ $url =~ ^[a-z]+://([^/]+)/ ]] && host=${BASH_REMATCH[1],,}
+
+# 非 GitHub 或不认识的主机：保持 makepkg 原有的 curl 行为（含断点续传）
+if [[ ! $host =~ $GH_HOST_RE ]]; then
+    exec "${CURL[@]}" -C - -o "$out" "$url"
+fi
+
+# http://github.com 规范成 https
+url=${url/#http:\/\//https:\/\/}
+
+fetch() { # $1=url, 其余为附加 curl 参数
+    local u=$1
+    shift
+    "${CURL[@]}" "$@" -C - -o "$out" "$u"
+}
+
+for m in $MIRRORS; do
+    m=${m%/}
+    log "镜像下载: $m/$url"
+    if fetch "$m/$url" "${MIRROR_LIMITS[@]}"; then
+        exit 0
+    fi
+    log "镜像失败，尝试下一个"
+done
+
+log "镜像均不可用，回退直连 GitHub"
+exec "${CURL[@]}" -C - -o "$out" "$url"
