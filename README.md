@@ -1,11 +1,12 @@
 # My-Cachyos-Setting
 
-个人 CachyOS / Arch 设置合集，按子目录分发，每个子目录都是一个可独立安装的 Arch 软件包（`makepkg` 直接可用）。
+个人 CachyOS / Arch 设置合集，按子目录分发，每个子目录是一份独立的安装方案或脚本。
 
 | 子目录 | 作用 |
 | --- | --- |
 | [`github-mirror-dl/`](github-mirror-dl/) | 让 `paru` / `makepkg` 构建时从 GitHub 下载源码和发布包走镜像，解决直连只有几十 KB/s 甚至卡死的问题 |
 | [`fonts/`](fonts/) | `apply-fonts.sh`：一键配置 fontconfig / KDE / GTK 的 Noto 字体方案，含中日韩分派与符号回退 |
+| [`fluxdown/`](fluxdown/) | FluxDown 下载管理器的安装指引：AUR 一行命令、便携 tar.gz 手动安装、依赖清单 |
 
 ---
 
@@ -165,6 +166,23 @@ chmod +x apply-fonts.sh
 - 脚本会提示缺少 `vivo Sans SC L3`（CJK 扩展 B–F 生僻字，不在官方仓库），只影响生僻字，不影响常规显示。
 - 字体目录取自 `XDG_DATA_HOME`（默认 `~/.local/share/fonts`），自定义过该变量的环境也能正确写入。
 - 生效方式：重新登录，或重启正在运行的应用。
+
+---
+
+## fluxdown/ —— FluxDown 安装指引
+
+FluxDown 是多协议下载管理器（HTTP/FTP/BitTorrent）。CachyOS / Arch 上推荐用 AUR：
+
+```bash
+paru -S --needed zerx-lab-fluxdown-bin
+```
+
+非 Arch 系统或想手动部署，可以下载官方 `FluxDown-<版本>-linux-x64.tar.gz`，把四个二进制和
+启动脚本放进 `/opt/fluxdown`，再建 `/usr/bin` 软链、安装 desktop 与图标并刷新缓存。
+
+完整步骤、依赖清单、浏览器扩展的 Native Messaging 配置，以及
+**为什么 Arch 系不建议用 tar.gz 覆盖安装（会丢自启与桌面集成）**，见
+[`fluxdown/README.md`](fluxdown/README.md)。
 
 ---
 
