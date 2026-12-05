@@ -28,18 +28,8 @@ log() { printf '==> %s\n' "$*"; }
 (( EUID == 0 )) && die "请用普通用户运行，不要 sudo 整个命令。"
 
 command -v curl >/dev/null 2>&1 || die "缺少 curl，请先安装。"
-command -v sudo >/dev/null 2>&1 || die "缺少 sudo，请先安装。"
 
-# 提前申请权限：后续脚本里的 sudo 就能直接用，不必从被占用的 stdin 读密码
-sudo -v
-
-# 全新系统可能没有 fontconfig，而 apply-fonts.sh 硬性依赖 fc-match
-if ! command -v fc-match >/dev/null 2>&1; then
-  command -v pacman >/dev/null 2>&1 || die "缺少 fc-match，请先安装 fontconfig。"
-  log "安装 fontconfig"
-  sudo pacman -S --needed --noconfirm fontconfig
-fi
-
+# fontconfig 与字体包的安装由 apply-fonts.sh 自己处理。
 # 依次尝试：GitHub raw -> jsDelivr -> gh-proxy
 log "下载 apply-fonts.sh（REF=$REF）"
 for url in \

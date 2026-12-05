@@ -123,27 +123,28 @@ pkexec pacman -R github-mirror-dl   # 或 sudo pacman -R github-mirror-dl
 在普通用户终端里粘贴这一行即可（**不要加 sudo**）：
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/redsoap-blip/My-Cachyos-Setting/main/fonts/apply-fonts.sh -o /tmp/apply-fonts.sh && bash /tmp/apply-fonts.sh -y
+```
+
+国内 raw 不通时，改用带镜像回退的引导器（同样粘贴一次）：
+
+```bash
 curl -fsSL https://raw.githubusercontent.com/redsoap-blip/My-Cachyos-Setting/main/fonts/install.sh | bash
 ```
 
-引导器会自动补上 `fontconfig`，并下载 `apply-fonts.sh` 执行。
+脚本会按需自动安装 `fontconfig` 和缺失字体包。不带参数即完整安装，没有 `--install` 开关。
 
-不带参数即完整安装（装包 + 写配置 + 刷缓存 + 验证），没有 `--install` 开关。
-参数会原样转发给 `apply-fonts.sh`：
+引导器支持参数转发：
 
 ```bash
-curl -fsSL .../install.sh | bash                        # 完整安装
-curl -fsSL .../install.sh | bash -s -- --check          # 只检查
-curl -fsSL .../install.sh | bash -s -- --dry-run        # 只预览
+curl -fsSL .../install.sh | bash -s -- --check
+curl -fsSL .../install.sh | bash -s -- --dry-run
 curl -fsSL .../install.sh | bash -s -- --local-fonts ~/backup/fonts
-curl -fsSL .../install.sh | bash -s -- --no-install     # 只写配置，不装包
-curl -fsSL .../install.sh | FONTS_REF=<commit> bash     # 固定版本，结果可复现
+curl -fsSL .../install.sh | bash -s -- --no-install
+curl -fsSL .../install.sh | FONTS_REF=<commit> bash
 ```
 
-> 想先审阅再执行，可以拆成两步（仍然只粘贴一次）：
-> `curl -fsSL .../install.sh -o /tmp/install-fonts.sh && bash /tmp/install-fonts.sh`
->
-> `FONTS_REF` 只固定被下载的 `apply-fonts.sh`；要连引导器本身也锁定，请把第一条命令里的 `main` 一并换成同一个 commit。
+> `FONTS_REF` 只固定引导器下载的脚本；短命令想固定版本，把 URL 里的 `main` 换成同一个 commit。
 
 ### 它做什么
 
@@ -161,7 +162,7 @@ curl -fsSL .../install.sh | FONTS_REF=<commit> bash     # 固定版本，结果�
 
 | 类型 | 组件 | 用途 |
 | --- | --- | --- |
-| 必需 | fontconfig（`fc-match` / `fc-cache` / `fc-list`） | 写配置、刷缓存、验证 |
+| 必需 | fontconfig（`fc-match` / `fc-cache` / `fc-list`） | 写配置、刷缓存、验证；Arch 系缺失时自动安装 |
 | 可选 | `pacman` + `sudo` | Arch 系自动安装缺失字体包 |
 | 可选 | `gsettings` | 写入 GTK 字体 |
 | 可选 | `kwriteconfig6` / `kwriteconfig5` | 写入 KDE 字体 |
@@ -170,18 +171,17 @@ curl -fsSL .../install.sh | FONTS_REF=<commit> bash     # 固定版本，结果�
 非 Arch 系统也能运行，只是不会自动装包：请自行确认系统里有
 `Noto Sans`、`Noto Sans CJK`、`Noto Color Emoji`、`DejaVu Sans`、`Noto Sans Symbols 2`。
 
-### 用法
+### 用法（已下载脚本）
+
+从 GitHub 点 **Download raw file** 保存后直接运行即可，无需 clone，也无需 `chmod +x`：
 
 ```bash
-cd fonts
-chmod +x apply-fonts.sh
-
-./apply-fonts.sh                  # 安装缺失字体包 + 写配置 + 刷缓存 + 验证
-./apply-fonts.sh --dry-run        # 只打印将要做什么，不修改任何东西
-./apply-fonts.sh --check          # 只检查当前状态
-./apply-fonts.sh --restore        # 回滚到最近一次 fonts.conf 备份
-./apply-fonts.sh --local-fonts ~/backup/fonts   # 额外导入本地字体到 ~/.local/share/fonts
-./apply-fonts.sh --no-install --no-desktop --no-cache   # 只写 fonts.conf
+bash ~/Downloads/apply-fonts.sh                  # 安装缺失字体包 + 写配置 + 刷缓存 + 验证
+bash ~/Downloads/apply-fonts.sh --dry-run        # 只打印将要做什么，不修改任何东西
+bash ~/Downloads/apply-fonts.sh --check          # 只检查当前状态
+bash ~/Downloads/apply-fonts.sh --restore        # 回滚到最近一次 fonts.conf 备份
+bash ~/Downloads/apply-fonts.sh --local-fonts ~/backup/fonts   # 额外导入本地字体到 ~/.local/share/fonts
+bash ~/Downloads/apply-fonts.sh --no-install --no-desktop --no-cache   # 只写 fonts.conf
 ```
 
 不要 `sudo` 整个脚本；需要装包时会自动调用 `sudo`（可用 `-y` 免询问）。

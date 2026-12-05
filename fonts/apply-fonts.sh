@@ -3,21 +3,21 @@
 # apply-fonts.sh — 一键恢复当前 fontconfig / KDE / GTK 字体设置
 #
 # 适用：CachyOS / Arch Linux（其他发行版只写配置，不自动装包）
-# 用法：
-#   ./apply-fonts.sh                 # 安装缺失字体包 + 写入配置 + 刷新缓存 + 验证
-#   ./apply-fonts.sh --dry-run       # 只打印将要做什么，不修改任何东西
-#   ./apply-fonts.sh --check         # 只检查当前状态，不修改
-#   ./apply-fonts.sh --restore       # 恢复最近一次备份的 fonts.conf
-#   ./apply-fonts.sh --local-fonts ~/backup/fonts
+# 保存为任意文件后直接运行，无需 clone 仓库，也无需 chmod +x：
+#   bash apply-fonts.sh                 # 安装缺失字体包 + 写入配置 + 刷新缓存 + 验证
+#   bash apply-fonts.sh --dry-run       # 只打印将要做什么，不修改任何东西
+#   bash apply-fonts.sh --check         # 只检查当前状态，不修改
+#   bash apply-fonts.sh --restore       # 恢复最近一次备份的 fonts.conf
+#   bash apply-fonts.sh --local-fonts ~/backup/fonts
 #                                    # 顺便把备份的本地字体复制到 ~/.local/share/fonts
-#   ./apply-fonts.sh --no-install --no-desktop --no-cache
+#   bash apply-fonts.sh --no-install --no-desktop --no-cache
 #                                    # 只写 fonts.conf
 #
 # 注意：不要用 sudo 运行整个脚本；需要装包时脚本会自己调用 sudo。
 #
 # 依赖：
-#   必需  fontconfig（fc-match / fc-cache / fc-list）
-#   可选  pacman + sudo   —— 仅 Arch 系用来自动安装缺失字体包
+#   必需  fontconfig（fc-match / fc-cache / fc-list）—— Arch 系缺失时自动安装
+#   可选  pacman + sudo   —— Arch 系用来自动安装 fontconfig 和缺失字体包
 #   可选  gsettings        —— 写入 GTK 字体
 #   可选  kwriteconfig6/5  —— 写入 KDE 字体
 #   可选  dbus-send        —— 通知 KDE 配置变更
@@ -75,13 +75,13 @@ apply-fonts.sh — 一键恢复当前 fontconfig / KDE / GTK 字体设置
 适用：CachyOS / Arch Linux（其他发行版只写配置，不自动装包）
 
 用法：
-  ./apply-fonts.sh                 # 安装缺失字体包 + 写入配置 + 刷新缓存 + 验证
-  ./apply-fonts.sh --dry-run       # 只打印将要做什么，不修改任何东西
-  ./apply-fonts.sh --check         # 只检查当前状态，不修改
-  ./apply-fonts.sh --restore       # 恢复最近一次备份的 fonts.conf
-  ./apply-fonts.sh --local-fonts ~/backup/fonts
+  bash apply-fonts.sh                 # 安装缺失字体包 + 写入配置 + 刷新缓存 + 验证
+  bash apply-fonts.sh --dry-run       # 只打印将要做什么，不修改任何东西
+  bash apply-fonts.sh --check         # 只检查当前状态，不修改
+  bash apply-fonts.sh --restore       # 恢复最近一次备份的 fonts.conf
+  bash apply-fonts.sh --local-fonts ~/backup/fonts
                                    # 顺便把备份的本地字体复制到 ~/.local/share/fonts
-  ./apply-fonts.sh --no-install --no-desktop --no-cache
+  bash apply-fonts.sh --no-install --no-desktop --no-cache
                                    # 只写 fonts.conf
 
 注意：不要用 sudo 运行整个脚本；需要装包时脚本会自己调用 sudo。
@@ -118,12 +118,38 @@ while (( $# )); do
   shift
 done
 
+# 管道 / 非交互运行时没有 tty 可以询问，默认按 -y 处理
+if [[ ! -t 0 ]] && (( ! ASSUME_YES )); then
+  ASSUME_YES=1
+  warn "非交互模式：自动确认安装"
+fi
+
 if [[ $EUID -eq 0 ]]; then
   die "请用普通用户运行，不要 sudo 整个脚本；脚本会在需要时装包时调用 sudo。"
 fi
 
-command -v fc-match >/dev/null 2>&1 || die "找不到 fc-match，请先安装 fontconfig。"
-command -v fc-cache >/dev/null 2>&1 || die "找不到 fc-cache，请先安装 fontconfig。"
+# fontconfig 是硬性依赖；Arch 系缺了就自己装，不留给用户猜
+ensure_fontconfig() {
+  if command -v fc-match >/dev/null 2>&1 && command -v fc-cache >/dev/null 2>&1; then
+    return 0
+  fi
+  if [[ "$MODE" == "check" ]]; then
+    warn "缺少 fontconfig；--check 模式不会安装"
+    return 0
+  fi
+  if command -v pacman >/dev/null 2>&1 && command -v sudo >/dev/null 2>&1; then
+    log "缺少 fontconfig，正在安装"
+    if (( ! DRY_RUN )); then
+      sudo -v || die "无法获取 sudo 权限，请手动安装 fontconfig。"
+      run sudo pacman -S --needed --noconfirm fontconfig
+      command -v fc-match >/dev/null 2>&1 || die "安装后仍找不到 fc-match。"
+      command -v fc-cache >/dev/null 2>&1 || die "安装后仍找不到 fc-cache。"
+    fi
+    return 0
+  fi
+  die "缺少 fontconfig（fc-match / fc-cache），请先安装。"
+}
+ensure_fontconfig
 
 # ---------------------------------------------------------------------------
 # 字体包
@@ -651,7 +677,7 @@ warn_local_fonts() {
   else
     warn "未检测到 vivo Sans SC L3：CJK 扩展 B–F 的生僻字可能缺字。"
     warn "它不在官方仓库；从旧系统备份 ~/.local/share/fonts/vivo-sans/ 后运行："
-    warn "  ./apply-fonts.sh --local-fonts ~/backup/fonts --no-install"
+    warn "  bash apply-fonts.sh --local-fonts ~/backup/fonts --no-install"
   fi
 }
 
