@@ -129,12 +129,15 @@ curl -fsSL https://raw.githubusercontent.com/redsoap-blip/My-Cachyos-Setting/mai
 引导器会先补上 `fontconfig`，再依次从 GitHub raw / jsDelivr / gh-proxy 下载 `apply-fonts.sh` 到临时文件后执行。
 它不会占用 stdin，也不需要你手动 `chmod +x`。
 
+不带任何参数就是完整安装（装缺失字体包 + 写配置 + 刷缓存 + 验证），无需 `--install` 开关。
 参数会原样转发给 `apply-fonts.sh`：
 
 ```bash
+curl -fsSL .../install.sh | bash                        # 完整安装（默认，就是上面那行）
 curl -fsSL .../install.sh | bash -s -- --check          # 只检查
 curl -fsSL .../install.sh | bash -s -- --dry-run        # 只预览
 curl -fsSL .../install.sh | bash -s -- --local-fonts ~/backup/fonts
+curl -fsSL .../install.sh | bash -s -- --no-install     # 只写配置，不装包
 curl -fsSL .../install.sh | FONTS_REF=<commit> bash     # 固定版本，结果可复现
 ```
 
