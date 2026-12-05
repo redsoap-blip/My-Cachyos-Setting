@@ -1,0 +1,29 @@
+# Maintainer: honchane <local>
+pkgname=gh-mirror-dl
+pkgver=2.0.1
+pkgrel=1
+pkgdesc='makepkg GitHub 下载加速：文件探测选源 + git+https 前缀回退（系统级）'
+arch=('any')
+url='https://github.com/'
+license=('MIT')
+depends=('bash' 'curl' 'gawk' 'git')
+conflicts=('github-mirror-dl')
+install=gh-mirror-dl.install
+source=('gh-dl' 'gh-speedtest' 'git' '10-gh-mirror.conf' 'sources.conf' 'README.md' 'LICENSE')
+sha256sums=('a516ca3d4d2df47f38f50229aa648176799779d190cd170c8579a9961f396ce5'
+            'e9a8e0d8ae6be3720983399c61f5adfd0f6276dfb8dce2b30dc1960819e5c4e9'
+            '4c286e5019721db0776ae4f8352dfe357881d4c1ae7413356354b9cbbe268c3a'
+            '08bef57400e569b4b5194027ee0dd03bf3e988328440102b2bb719f5f204e360'
+            'fd0ce52a11c02a005ffa3933b3354d56a9c6e8b0f5ab8000e667b10bae5b3d7f'
+            'ea96ddd8563f86c652ba0160000422a7b978655db918161c3bf522db47392560'
+            '190e3cefcb74942c53e8ca1bbad68fe40aa9625eb22878eacdfa806de2cb80ff')
+
+package() {
+    install -Dm755 gh-dl "$pkgdir/usr/bin/gh-dl"
+    install -Dm755 gh-speedtest "$pkgdir/usr/bin/gh-speedtest"
+    install -Dm755 git "$pkgdir/usr/lib/gh-mirror/bin/git"
+    install -Dm644 10-gh-mirror.conf "$pkgdir/etc/makepkg.conf.d/10-gh-mirror.conf"
+    install -Dm644 sources.conf "$pkgdir/etc/gh-mirror/sources.conf"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

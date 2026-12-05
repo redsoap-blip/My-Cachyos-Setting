@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+# gh-speedtest — 对 gh-mirror 源列表做限时取样测速
+#
+# 用法:
+#   gh-speedtest                 仅测速并打印结果
+#   gh-speedtest --set           测速后按速度写入 state（gh-dl 使用）
+#
+# 环境变量:
+#   GH_MIRROR_DIR          配置目录，默认 ~/.config/gh-mirror
+#   GH_SPEEDTEST_URL       测速资产，默认 jq 的 2.3MB 发布件
+#   GH_SPEEDTEST_SECONDS   每个源的采样秒数，默认 6
+set -euo pipefail
+
+if [[ -n ${GH_MIRROR_DIR:-} ]]; then
+    CONF_DIR=$GH_MIRROR_DIR
+elif [[ -r /etc/gh-mirror/sources.conf ]]; then
+    CONF_DIR=/etc/gh-mirror
+else
+    CONF_DIR=$HOME/.config/gh-mirror
+fi
+STATE_DIR=${GH_MIRROR_STATE_DIR:-${XDG_RUNTIME_DIR:-/tmp}/gh-mirror-${UID}}
+STATE_FILE=${GH_MIRROR_STATE:-$STATE_DIR/state}
+SOURCES_FILE=$CONF_DIR/sources.conf
+TEST_URL=${GH_SPEEDTEST_URL:-https://github.com/jqlang/jq/releases/download/jq-1.7.1/jq-linux-amd64}
+SAMPLE_SECONDS=${GH_SPEEDTEST_SECONDS:-6}
+
+die() {
+    printf 'gh-speedtest: %s\n' "$*" >&2
+    exit 1
+}
+
+url_has_creds() {
+    local u=${1,,}
+    local re='[?&;#](access_token|refresh_token|id_token|private_token|token|authorization|auth|api_key|apikey|api-key|secret|client_secret|signature|sig|x-amz-[a-z0-9-]+|x-goog-[a-z0-9-]+)='
+    [[ $u =~ ^[a-z][a-z0-9+.-]*://[^/?#]*@ ]] && return 0
+    [[ $u =~ $re ]] && return 0
+    [[ $u == *authorization:* ]] && return 0
+    return 1
+}
+
+usage() {
+    cat <<'EOF'
+用法: gh-speedtest [--set] [--quiet] [--url URL] [--seconds N]
+
+  --set          测速并把结果按速度写入 state
+  --quiet        不输出额外提示
+  --url URL      指定测速用的 GitHub 资产
+  --seconds N    每个源的采样秒数（默认 6）
+
+环境变量: GH_MIRROR_DIR、GH_SPEEDTEST_URL、GH_SPEEDTEST_SECONDS
+EOF
+}
+
+SET=0
+QUIET=0
+while (($#)); do
+    case $1 in
+        --set)
+            SET=1
+            ;;
+        --quiet|-q)
+            QUIET=1
+            ;;
+        --url)
+            (($# >= 2)) || die '--url 缺少参数'
+            TEST_URL=$2
+            shift
+            ;;
+        --seconds)
+            (($# >= 2)) || die '--seconds 缺少参数'
+            SAMPLE_SECONDS=$2
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            printf 'gh-speedtest: 未知参数: %s\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+[[ -r $SOURCES_FILE ]] || die "找不到源列表: $SOURCES_FILE"
+[[ $TEST_URL =~ ^https?:// ]] || die "测速 URL 必须以 http(s):// 开头: $TEST_URL"
+[[ $SAMPLE_SECONDS =~ ^[0-9]+$ ]] && ((SAMPLE_SECONDS >= 1)) || die "采样秒数必须是正整数: $SAMPLE_SECONDS"
+command -v curl >/dev/null || die '缺少 curl'
+
+declare -a names=() prefixes=()
+while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    [[ $line =~ ^[[:space:]]*$ ]] && continue
+    [[ $line =~ ^[[:space:]]*# ]] && continue
+    read -r name prefix _rest <<<"$line"
+    [[ -n ${name:-} && -n ${prefix:-} ]] || die "源列表格式错误（应为: 名称 前缀）: $line"
+    case $prefix in
+        -|https://*) ;;
+        http://*)
+            printf 'gh-speedtest: 警告: 明文源条目 %s（%s）：仅用于有校验值的源码\n' \
+                "$name" "$prefix" >&2
+            ;;
+        *)
+            printf 'gh-speedtest: 忽略不支持的源 %s（%s）\n' "$name" "$prefix" >&2
+            continue
+            ;;
+    esac
+    if printf '%s\n' "${names[@]}" 2>/dev/null | grep -qxF -- "$name"; then
+        die "源名称重复: $name"
+    fi
+    names+=("$name")
+    prefixes+=("$prefix")
+done <"$SOURCES_FILE"
+
+# 带凭据的测速 URL 只测直连，避免凭据被发往任何镜像
+if url_has_creds "$TEST_URL"; then
+    printf 'gh-speedtest: 测速 URL 含凭据，跳过所有镜像，仅测直连\n' >&2
+    names=(direct)
+    prefixes=(-)
+fi
+
+(( ${#names[@]} > 0 )) || die "源列表为空: $SOURCES_FILE"
+
+((QUIET)) || printf '测速资产: %s\n' "$TEST_URL"
+printf '%-20s %-6s %12s\n' '源' 'HTTP' '速度'
+printf '%s\n' '------------------------------------------------'
+
+declare -a results=()
+for i in "${!names[@]}"; do
+    name=${names[$i]}
+    prefix=${prefixes[$i]}
+    if [[ $prefix == - ]]; then
+        test_url=$TEST_URL
+    else
+        test_url="${prefix%/}/$TEST_URL"
+    fi
+
+    code=000
+    speed=0
+    sample=$(curl -g -L -sS -o /dev/null --connect-timeout 5 --max-time "$SAMPLE_SECONDS" \
+        -w '%{http_code} %{speed_download}' "$test_url" 2>/dev/null) || true
+    if [[ -n ${sample:-} ]]; then
+        read -r code speed <<<"$sample"
+    fi
+    [[ $code == 2* ]] || speed=0
+
+    printf '%-20s %-6s %9.1f KB/s\n' "$name" "$code" \
+        "$(awk -v s="$speed" 'BEGIN{printf "%.1f", s/1024}')"
+    results+=("$(printf '%s\t%s\t%s' "$speed" "$name" "$code")")
+done
+
+mapfile -t sorted < <(printf '%s\n' "${results[@]}" | sort -t $'\t' -k1,1nr)
+
+if ((SET)); then
+    mkdir -p "$(dirname "$STATE_FILE")"
+    {
+        printf '# gh-mirror state v1\n'
+        printf '# generated_epoch %s\n' "$(date +%s)"
+        printf '# generated_at %s\n' "$(date '+%F %T %Z')"
+        printf '# test_url %s\n' "$TEST_URL"
+        for row in "${sorted[@]}"; do
+            IFS=$'\t' read -r speed name code <<<"$row"
+            printf '%s %s\n' "$name" "$speed"
+        done
+    } >"$STATE_FILE.tmp"
+    mv -f "$STATE_FILE.tmp" "$STATE_FILE"
+    ((QUIET)) || printf '\n已写入: %s\n' "$STATE_FILE"
+fi
+
+((QUIET)) || {
+    printf '\n按当前速度排序:\n'
+    for row in "${sorted[@]}"; do
+        IFS=$'\t' read -r speed name code <<<"$row"
+        printf '  %-20s %9.1f KB/s (HTTP %s)\n' "$name" \
+            "$(awk -v s="$speed" 'BEGIN{printf "%.1f", s/1024}')" "$code"
+    done
+}

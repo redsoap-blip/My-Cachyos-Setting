@@ -1,0 +1,29 @@
+post_install() {
+    cat <<'EOF'
+==> gh-mirror-dl 2.0.1 已安装
+    /usr/bin/gh-dl                 文件下载器（http/https）
+    /usr/bin/gh-speedtest          测速与顺序缓存
+    /usr/lib/gh-mirror/bin/git     makepkg 的 git+https shim
+    /etc/gh-mirror/sources.conf    源列表
+    /etc/makepkg.conf.d/10-gh-mirror.conf
+
+建议首次执行一次（写入当前用户的运行时状态，不落系统配置）：
+    gh-speedtest --set
+
+如仍装着旧的 github-mirror-dl，请先 pacman -R github-mirror-dl，避免两层 DLAGENTS。
+EOF
+}
+
+post_upgrade() {
+    post_install
+}
+
+pre_remove() {
+    cat <<'EOF'
+==> 正在移除 gh-mirror-dl
+    将删除 /usr/bin/gh-dl、/usr/bin/gh-speedtest、/usr/lib/gh-mirror、
+    /etc/gh-mirror 和 /etc/makepkg.conf.d/10-gh-mirror.conf。
+    用户运行时缓存位于 $XDG_RUNTIME_DIR/gh-mirror-<uid>（或 /tmp/gh-mirror-<uid>），
+    重启/注销后自动消失；如需立即清理，可手动删除该目录。
+EOF
+}

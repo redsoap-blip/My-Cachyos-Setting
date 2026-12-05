@@ -1,0 +1,289 @@
+#!/usr/bin/env bash
+# gh-mirror git shim — 只用于 makepkg 的 git+https 源
+#
+# makepkg 的 VCS 源不走 DLAGENTS，而是直接调用 git clone/fetch。
+# 系统包的 /etc/makepkg.conf.d/10-gh-mirror.conf 会把本目录放到 PATH 最前面，
+# 因此只有 makepkg 及其子进程会用到这个 shim；用户手动 git 不受影响。
+#
+# 策略：按 gh-speedtest --set 的速度顺序尝试各前缀，失败回退直连；
+# 克隆成功后把 remote.origin.url 改回原始 URL，保证 makepkg 的仓库一致性检查通过。
+set -euo pipefail
+
+REAL_GIT=/usr/bin/git
+CONF_DIR=${GH_MIRROR_DIR:-/etc/gh-mirror}
+SOURCES_FILE=$CONF_DIR/sources.conf
+STATE_DIR=${GH_MIRROR_STATE_DIR:-${XDG_RUNTIME_DIR:-/tmp}/gh-mirror-${UID}}
+STATE_FILE=${GH_MIRROR_STATE:-$STATE_DIR/state}
+GIT_TIMEOUT=${GH_GIT_TIMEOUT:-30}
+
+log() { printf '  -> [git] %s\n' "$*" >&2; }
+
+# 命中任一凭据/签名特征即返回 0（命中后禁止走镜像）
+url_has_creds() {
+    local u=${1,,}
+    local re='[?&;#](access_token|refresh_token|id_token|private_token|token|authorization|auth|api_key|apikey|api-key|secret|client_secret|signature|sig|x-amz-[a-z0-9-]+|x-goog-[a-z0-9-]+)='
+    [[ $u =~ ^[a-z][a-z0-9+.-]*://[^/?#]*@ ]] && return 0
+    [[ $u =~ $re ]] && return 0
+    [[ $u == *authorization:* ]] && return 0
+    return 1
+}
+
+args_have_creds() {
+    local a
+    for a in "$@"; do
+        url_has_creds "$a" && return 0
+    done
+    return 1
+}
+
+redact_url() {
+    local u=$1
+    u=$(printf '%s' "$u" | sed -E 's#://[^/?#]*@#://***@#')
+    u=$(printf '%s' "$u" | sed -E 's/([?&;#](access_token|refresh_token|id_token|private_token|token|authorization|auth|api_key|apikey|api-key|secret|client_secret|signature|sig|x-amz-[a-z0-9-]+|x-goog-[a-z0-9-]+)=)[^&;#]*/\1***/Ig')
+    printf '%s' "$u"
+}
+
+# 从 makepkg 注入的源信息判断该 git URL 是否钉死 commit
+VCS_POLICY=''
+VCS_REASON=''
+lookup_vcs_policy() {
+    local u=$1 kind key policy frag
+    VCS_POLICY='mutable'
+    VCS_REASON='未找到钉死 commit 的信息'
+    [[ -n ${GH_MIRROR_SOURCE_INFO:-} ]] || return 1
+    while IFS=$'\t' read -r kind key policy frag; do
+        [[ $kind == G && $key == "$u" ]] || continue
+        VCS_POLICY=$policy
+        if [[ $policy == pinned ]]; then
+            VCS_REASON="已钉 commit ${frag#commit=}"
+        elif [[ $frag == branch=* ]]; then
+            VCS_REASON="跟随分支 ${frag#branch=}（未钉 commit）"
+        elif [[ $frag == tag=* ]]; then
+            VCS_REASON="跟随可变 tag ${frag#tag=}（未钉 commit）"
+        elif [[ -n $frag ]]; then
+            VCS_REASON="未钉 commit（$frag）"
+        else
+            VCS_REASON='跟随默认分支（未钉 commit）'
+        fi
+        return 0
+    done <<<"$GH_MIRROR_SOURCE_INFO"
+    return 1
+}
+
+[[ -x $REAL_GIT ]] || { log "找不到 $REAL_GIT"; exit 127; }
+
+declare -A prefix=()
+declare -a conf_order=()
+if [[ -r $SOURCES_FILE ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        [[ $line =~ ^[[:space:]]*$ ]] && continue
+        [[ $line =~ ^[[:space:]]*# ]] && continue
+        read -r name p _rest <<<"$line"
+        [[ -n ${name:-} && -n ${p:-} ]] || continue
+        case $p in
+            -|https://*) ;;
+            http://*)
+                log "警告：明文源条目 $name（$p）：仅用于有校验值的源码"
+                ;;
+            *)
+                log "忽略不支持的源 $name（$p）"
+                continue
+                ;;
+        esac
+        prefix[$name]=$p
+        conf_order+=("$name")
+    done <"$SOURCES_FILE"
+fi
+
+# 顺序：state 中速度 > 0 的前缀（gh-speedtest --set 的结果），
+# 然后是 sources.conf 中其余非 direct 源，最后 direct 兜底。
+declare -a order=()
+if [[ -r $STATE_FILE ]]; then
+    while read -r name speed _rest; do
+        if [[ -z ${name:-} || $name == \#* ]]; then
+            continue
+        fi
+        [[ $speed =~ ^[0-9]+$ ]] || continue
+        ((speed > 0)) || continue
+        [[ -n ${prefix[$name]+x} ]] || continue
+        if [[ $name == direct ]]; then
+            continue
+        fi
+        already=0
+        for x in "${order[@]:-}"; do
+            [[ $x == "$name" ]] && { already=1; break; }
+        done
+        ((already)) || order+=("$name")
+    done <"$STATE_FILE"
+fi
+for n in "${conf_order[@]}"; do
+    if [[ $n == direct ]]; then
+        continue
+    fi
+    already=0
+    for x in "${order[@]:-}"; do
+        [[ $x == "$n" ]] && { already=1; break; }
+    done
+    ((already)) || order+=("$n")
+done
+order+=(direct)
+
+is_github_url() {
+    [[ $1 =~ ^https://(github\.com|codeload\.github\.com|raw\.githubusercontent\.com|release-assets\.githubusercontent\.com|objects\.githubusercontent\.com|gist\.github\.com|gist\.githubusercontent\.com)(/|$) ]]
+}
+
+# 合并已有的 GIT_CONFIG_COUNT，不覆盖调用方注入的 git 配置
+run_rewritten() {
+    local base=$1
+    shift
+    local n=${GIT_CONFIG_COUNT:-0}
+    timeout "$GIT_TIMEOUT" env GIT_CONFIG_COUNT=$((n + 1)) \
+        "GIT_CONFIG_KEY_$n=url.${base%/}/https://github.com/.insteadOf" \
+        "GIT_CONFIG_VALUE_$n=https://github.com/" \
+        "$REAL_GIT" "$@"
+}
+
+args=("$@")
+[[ ${#args[@]} -gt 0 ]] || exec "$REAL_GIT"
+
+# ---- git clone（makepkg 的 VCS 下载入口）----
+if [[ ${args[0]} == clone ]]; then
+    url=''
+    url_idx=-1
+    for ((i = 1; i < ${#args[@]}; i++)); do
+        if [[ ${args[$i]} =~ ^https?:// ]]; then
+            url=${args[$i]}
+            url_idx=$i
+            break
+        fi
+    done
+    # 明文 http 源码：不使用镜像，只走直连，并每次警告
+    if [[ $url == http://* ]]; then
+        log '警告：该源码使用明文 http，建议上游改为 https；只用直连'
+        exec "$REAL_GIT" "${args[@]}"
+    fi
+    if [[ -z $url ]] || ! is_github_url "$url"; then
+        exec "$REAL_GIT" "${args[@]}"
+    fi
+    if url_has_creds "$url" || args_have_creds "${args[@]}"; then
+        log "镜像策略: 只用直连（URL 或参数含凭据，跳过所有镜像）：$(redact_url "$url")"
+        exec "$REAL_GIT" "${args[@]}"
+    fi
+    lookup_vcs_policy "$url" || true
+    if [[ $VCS_POLICY != pinned ]]; then
+        log "镜像策略: 只用直连（$VCS_REASON）"
+        exec "$REAL_GIT" "${args[@]}"
+    fi
+    log "镜像策略: 允许镜像（$VCS_REASON）"
+
+    dest=''
+    if ((url_idx + 1 < ${#args[@]})); then
+        dest=${args[$((url_idx + 1))]}
+    fi
+    created=0
+    [[ -n $dest && -e $dest ]] || created=1
+
+    first=1
+    for name in "${order[@]}"; do
+        attempts=1
+        if ((first)) && [[ $name != direct ]]; then
+            attempts=2
+            first=0
+        fi
+        p=${prefix[$name]:-}
+        if [[ $name == direct || $p == - ]]; then
+            log "克隆尝试 direct: $(redact_url "$url")"
+            if timeout "$GIT_TIMEOUT" "$REAL_GIT" "${args[@]}"; then
+                log 'direct 克隆成功'
+                exit 0
+            else
+                rc=$?
+            fi
+            log "direct 失败（$rc）"
+            if ((created)) && [[ -n $dest ]]; then
+                rm -rf -- "$dest"
+            fi
+            continue
+        fi
+
+        full="${p%/}/$url"
+        for ((a = 1; a <= attempts; a++)); do
+            log "克隆尝试 $name: $(redact_url "$full")（第 $a 次）"
+            if run_rewritten "$p" "${args[@]}"; then
+                if [[ -n $dest && -d $dest ]]; then
+                    "$REAL_GIT" -C "$dest" config remote.origin.url "$url"
+                fi
+                log "$name 克隆成功"
+                exit 0
+            else
+                rc=$?
+            fi
+            log "$name 失败（$rc）"
+            if ((created)) && [[ -n $dest ]]; then
+                rm -rf -- "$dest"
+            fi
+        done
+    done
+
+    log '所有源均失败，最后直连重试'
+    exec "$REAL_GIT" "${args[@]}"
+fi
+
+# ---- git fetch（makepkg 更新裸仓库）----
+fetch_args=()
+if [[ ${args[0]} == fetch ]]; then
+    fetch_args=("${args[@]}")
+elif [[ ${args[0]} == -c && ${args[2]:-} == fetch ]]; then
+    fetch_args=("${args[@]}")
+fi
+
+if ((${#fetch_args[@]})); then
+    origin=$("$REAL_GIT" config --get remote.origin.url 2>/dev/null || true)
+    # 明文 http 源码：不使用镜像，只走直连，并每次警告
+    if [[ $origin == http://* ]]; then
+        log '警告：该源码使用明文 http，建议上游改为 https；只用直连'
+        exec "$REAL_GIT" "${args[@]}"
+    fi
+    if [[ -z $origin ]] || ! is_github_url "$origin"; then
+        exec "$REAL_GIT" "${args[@]}"
+    fi
+    if url_has_creds "$origin" || args_have_creds "${args[@]}"; then
+        log "镜像策略: 只用直连（remote.origin.url 或参数含凭据）：$(redact_url "$origin")"
+        exec "$REAL_GIT" "${args[@]}"
+    fi
+    lookup_vcs_policy "$origin" || true
+    if [[ $VCS_POLICY != pinned ]]; then
+        log "镜像策略: 只用直连（$VCS_REASON）"
+        exec "$REAL_GIT" "${args[@]}"
+    fi
+    log "镜像策略: 允许镜像（$VCS_REASON）"
+
+    for name in "${order[@]}"; do
+        p=${prefix[$name]:-}
+        if [[ $name == direct || $p == - ]]; then
+            log "fetch 尝试 direct: $(redact_url "$origin")"
+            if timeout "$GIT_TIMEOUT" "$REAL_GIT" "${args[@]}"; then
+                log 'direct fetch 成功'
+                exit 0
+            else
+                rc=$?
+            fi
+            log "direct 失败（$rc）"
+            continue
+        fi
+        log "fetch 尝试 $name: $(redact_url "${p%/}/$origin")"
+        if run_rewritten "$p" "${args[@]}"; then
+            log "$name fetch 成功"
+            exit 0
+        else
+            rc=$?
+        fi
+        log "$name 失败（$rc）"
+    done
+
+    log '所有源均失败，最后直连重试'
+    exec "$REAL_GIT" "${args[@]}"
+fi
+
+exec "$REAL_GIT" "$@"

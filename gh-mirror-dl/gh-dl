@@ -1,0 +1,766 @@
+#!/usr/bin/env bash
+# gh-dl — GitHub 下载包装器（makepkg DLAGENT / 独立使用）
+#
+# 用法:
+#   gh-dl -o <输出文件> <URL>
+#   gh-dl <输出文件> <URL>
+#
+# 行为:
+#   1. 非 GitHub 域名：直接交给 curl，保持原有语义
+#   2. GitHub 域名：并行短时探测所有候选源（Range 请求）；慢但能读到真实字节的源
+#      仍按字节/耗时参与排序，只有 HTTP 错误、空响应、HTML 错误页、连接失败才判坏
+#   3. 全部源都无有效数据时，按“读到的字节数”弱排序，最后才退回 state 顺序
+#   4. 下载中途明显降速：重新探测剩余源（从当前断点位置探测），从断点续传切换
+#   5. 全部源不可用：回退直连；直连也失败才返回非 0
+#   6. 镜像策略：https 源码且有校验值才允许走镜像；镜像内容校验失败会清理，
+#      之后只用直连重试一次。校验为 SKIP、无校验信息、明文 http 源、带凭据
+#      的请求都只走直连，并在日志里写明原因。
+#
+# 环境变量:
+#   GH_MIRROR_DIR               配置目录（默认 ~/.config/gh-mirror）
+#   GH_DL_PROBE_SECONDS         单源探测时长，默认 3.5
+#   GH_DL_PROBE_RANGE_BYTES     探测读取上限，默认 524288（512KB）；与时长先到者为准
+#   GH_DL_PROBE_CONNECT_TIMEOUT 探测连接超时，默认 4
+#   GH_DL_MIN_SPEED_BPS         降速判定的绝对下限，默认 20480（20KB/s）
+#   GH_DL_SLOW_RATIO            降速判定比例（相对探测速度的百分比），默认 30
+#   GH_DL_SLOW_SECONDS          低速持续秒数，默认 5
+#   GH_DL_MAX_ROUNDS            中途重新探测次数上限，默认 3
+#   GH_MIRROR_STATE_MAX_AGE     state 最长有效秒数，默认 604800（7 天）
+#   GH_DL_SKIP_SPEEDTEST=1      跳过过期 state 的自动测速
+#   GH_DL_NO_PROGRESS=1         关闭下载进度条（默认仅在 stderr 为终端时显示）
+#   GH_DL_SHA256 / GH_DL_SHA512 手动校验值；优先于 makepkg 注入的校验值
+#
+# 安全规则（硬性）:
+#   - URL 中带凭据（user:pass@、token/access_token/private_token、X-Amz-* 签名等）
+#     时跳过所有镜像，只允许直连，且日志中凭据会被脱敏
+#   - 镜像条目中的明文 http:// 保留但标注「仅用于有校验值的源码」；
+#     源码 URL 本身是 http:// 时不使用任何镜像前缀，并每次打印明文警告
+set -euo pipefail
+
+if [[ -n ${GH_MIRROR_DIR:-} ]]; then
+    CONF_DIR=$GH_MIRROR_DIR
+elif [[ -r /etc/gh-mirror/sources.conf ]]; then
+    CONF_DIR=/etc/gh-mirror
+else
+    CONF_DIR=$HOME/.config/gh-mirror
+fi
+STATE_DIR=${GH_MIRROR_STATE_DIR:-${XDG_RUNTIME_DIR:-/tmp}/gh-mirror-${UID}}
+STATE_FILE=${GH_MIRROR_STATE:-$STATE_DIR/state}
+SOURCES_FILE=$CONF_DIR/sources.conf
+PROBE_SECONDS=${GH_DL_PROBE_SECONDS:-3.5}
+PROBE_RANGE=${GH_DL_PROBE_RANGE_BYTES:-524288}
+PROBE_CONNECT_TIMEOUT=${GH_DL_PROBE_CONNECT_TIMEOUT:-4}
+MIN_SPEED=${GH_DL_MIN_SPEED_BPS:-20480}
+SLOW_RATIO=${GH_DL_SLOW_RATIO:-30}
+SLOW_SECONDS=${GH_DL_SLOW_SECONDS:-5}
+MAX_ROUNDS=${GH_DL_MAX_ROUNDS:-3}
+CONNECT_TIMEOUT=${GH_DL_CONNECT_TIMEOUT:-15}
+MIRROR_CONNECT_TIMEOUT=${GH_DL_MIRROR_CONNECT_TIMEOUT:-8}
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
+GH_HOST_RE='^(github\.com|codeload\.github\.com|raw\.githubusercontent\.com|release-assets\.githubusercontent\.com|objects\.githubusercontent\.com|gist\.github\.com|gist\.githubusercontent\.com)$'
+
+die() {
+    printf 'gh-dl: %s\n' "$*" >&2
+    exit 1
+}
+
+log() {
+    printf '  -> %s\n' "$*" >&2
+}
+
+usage() {
+    cat <<'EOF'
+用法: gh-dl -o <输出文件> <URL>
+      gh-dl <输出文件> <URL>
+
+支持的 curl 兼容参数: -o/--output、-C/--continue-at、-f/--fail、-L/--location、
+-q、-g、-s、-S、-A/--user-agent、-b/--cookie、-e/--referer、--retry、
+--retry-delay、--connect-timeout、--max-time、--progress-bar
+
+环境变量: GH_MIRROR_DIR、GH_DL_PROBE_SECONDS、GH_DL_PROBE_RANGE_BYTES、
+GH_DL_PROBE_CONNECT_TIMEOUT、GH_DL_MIN_SPEED_BPS、
+GH_DL_SLOW_RATIO、GH_DL_SLOW_SECONDS、GH_DL_MAX_ROUNDS、
+GH_MIRROR_STATE_MAX_AGE、GH_DL_SKIP_SPEEDTEST、GH_DL_NO_PROGRESS、
+GH_DL_SHA256、GH_DL_SHA512
+EOF
+}
+
+out=''
+url=''
+declare -a positional=()
+while (($#)); do
+    case $1 in
+        -o|--output)
+            (($# >= 2)) || { printf 'gh-dl: %s 缺少参数\n' "$1" >&2; exit 2; }
+            out=$2
+            shift 2
+            ;;
+        --output=*)
+            out=${1#*=}
+            shift
+            ;;
+        -C|--continue-at)
+            (($# >= 2)) || { printf 'gh-dl: %s 缺少参数\n' "$1" >&2; exit 2; }
+            shift 2
+            ;;
+        --continue-at=*)
+            shift
+            ;;
+        -f|--fail|-L|--location|-q|-g|-s|-S|-#|--progress-bar)
+            shift
+            ;;
+        -b|--cookie|-e|--referer|-A|--user-agent|--retry|--retry-delay|--connect-timeout|--max-time)
+            (($# >= 2)) || { printf 'gh-dl: %s 缺少参数\n' "$1" >&2; exit 2; }
+            shift 2
+            ;;
+        --cookie=*|--referer=*|--user-agent=*|--retry=*|--retry-delay=*|--connect-timeout=*|--max-time=*)
+            shift
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        --)
+            shift
+            positional+=("$@")
+            break
+            ;;
+        -*)
+            printf 'gh-dl: 不支持的参数: %s\n' "$1" >&2
+            usage >&2
+            exit 2
+            ;;
+        *)
+            positional+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [[ -z $out && ${#positional[@]} -ge 2 ]]; then
+    out=${positional[0]}
+    url=${positional[1]}
+elif [[ -z $url && ${#positional[@]} -ge 1 ]]; then
+    url=${positional[-1]}
+fi
+
+[[ -n $out ]] || die '缺少输出文件（-o）'
+[[ -n $url ]] || die '缺少下载 URL'
+[[ $url =~ ^https?:// ]] || die "URL 必须以 http(s):// 开头: $url"
+
+host=''
+[[ $url =~ ^[a-z]+://([^/]+) ]] && host=${BASH_REMATCH[1]}
+host=${host,,}
+host=${host%%:*}
+
+warn() { printf 'gh-dl: 警告: %s\n' "$*" >&2; }
+
+# 命中任一凭据/签名特征即返回 0（命中后禁止走镜像）
+url_has_creds() {
+    local u=${1,,}
+    local re='[?&;#](access_token|refresh_token|id_token|private_token|token|authorization|auth|api_key|apikey|api-key|secret|client_secret|signature|sig|x-amz-[a-z0-9-]+|x-goog-[a-z0-9-]+)='
+    # URL 内嵌 user:pass@
+    [[ $u =~ ^[a-z][a-z0-9+.-]*://[^/?#]*@ ]] && return 0
+    # 查询串 / 片段中的常见凭据与签名参数
+    [[ $u =~ $re ]] && return 0
+    [[ $u == *authorization:* ]] && return 0
+    return 1
+}
+
+# 日志脱敏：隐藏 user:pass@ 与敏感参数值
+redact_url() {
+    local u=$1
+    u=$(printf '%s' "$u" | sed -E 's#://[^/?#]*@#://***@#')
+    u=$(printf '%s' "$u" | sed -E 's/([?&;#](access_token|refresh_token|id_token|private_token|token|authorization|auth|api_key|apikey|api-key|secret|client_secret|signature|sig|x-amz-[a-z0-9-]+|x-goog-[a-z0-9-]+)=)[^&;#]*/\1***/Ig')
+    printf '%s' "$u"
+}
+
+# 从 makepkg 注入的 GH_MIRROR_SOURCE_INFO 中查找包名与该 URL 的校验值
+lookup_source_info() {
+    local u=$1 kind key a b
+    INFO_FOUND=0
+    PKG_NAME=''
+    EXPECTED_ALGO=''
+    EXPECTED_SUM=''
+    [[ -n ${GH_MIRROR_SOURCE_INFO:-} ]] || return 1
+    while IFS=$'\t' read -r kind key a b; do
+        case $kind in
+            P)
+                PKG_NAME=$key
+                ;;
+            F)
+                [[ $key == "$u" ]] || continue
+                INFO_FOUND=1
+                if [[ -n $a && $a != none && -n $b && $b != SKIP && $b =~ ^[0-9a-f]+$ ]]; then
+                    EXPECTED_ALGO=$a
+                    EXPECTED_SUM=$b
+                fi
+                return 0
+                ;;
+        esac
+    done <<<"$GH_MIRROR_SOURCE_INFO"
+    return 1
+}
+
+# 有校验值时校验；失败删除输出文件以便重试
+verify_checksum() {
+    local tool actual
+    [[ -n ${EXPECTED_SUM:-} ]] || return 0
+    case ${EXPECTED_ALGO:-} in
+        sha256|sha512|b2) tool=${EXPECTED_ALGO}sum ;;
+        *) die "不支持的校验算法: ${EXPECTED_ALGO:-}" ;;
+    esac
+    [[ $EXPECTED_SUM =~ ^[0-9a-f]+$ ]] || die "校验值格式错误: $EXPECTED_SUM"
+    command -v "$tool" >/dev/null 2>&1 || die "缺少 $tool（coreutils）"
+    actual=$("$tool" -- "$out" | awk '{print $1}')
+    if [[ $actual != "$EXPECTED_SUM" ]]; then
+        log "$tool 校验失败（期望 $EXPECTED_SUM，实际 $actual），删除文件以便重试"
+        rm -f -- "$out" "$out.gh-dl-source"
+        return 1
+    fi
+    log "$tool 校验通过"
+    return 0
+}
+
+finish_success() { # $1=完成说明 $2=verified 表示已校验
+    local label=${1:-下载完成}
+    rm -f -- "$out.gh-dl-source"
+    if [[ ${2:-} != verified ]]; then
+        verify_checksum || exit 1
+    fi
+    log "$label"
+    exit 0
+}
+
+# curl 可重试的传输错误（超时、连接中断、DNS 等）；HTTP 错误不在此列
+curl_retryable() {
+    case $1 in
+        5|6|7|18|28|35|52|56|92) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+direct_download() { # $1=clean 表示失败时删除部分文件
+    local rc=0 resp_type='' attempt
+    # 每次重试都用独立的 curl 进程，配合 -C - 让进度从真实断点继续；
+    # 不用 curl 内部 --retry，避免它在重试时把进度计数重置。
+    for attempt in 1 2 3; do
+        rc=0
+        resp_type=$(run_dl_curl "${dl_curl[@]}" --connect-timeout "$CONNECT_TIMEOUT" \
+            -C - -o "$out" -w '%{content_type}' "$url") || rc=$?
+        ((rc == 0)) && break
+        curl_retryable "$rc" || break
+        ((attempt < 3)) && sleep 2
+    done
+    if ((rc != 0)); then
+        log "直连失败（curl 退出码 $rc）"
+        if [[ ${1:-} == clean ]]; then
+            rm -f -- "$out" "$out.gh-dl-source"
+        fi
+        return "$rc"
+    fi
+    if [[ ${resp_type,,} == text/html* || ${resp_type,,} == application/xhtml* ]]; then
+        log '直连返回 HTML 内容，判定失败并删除'
+        rm -f -- "$out" "$out.gh-dl-source"
+        return 1
+    fi
+    finish_success '直连下载完成'
+}
+
+base_curl=(/usr/bin/curl -sS -g -fL)
+if [[ ${GH_DL_INSECURE:-} == 1 ]]; then
+    base_curl+=(-k)
+fi
+
+# 下载阶段专用的 curl 参数：stderr 是终端且未关闭时才显示进度；
+# 非终端（重定向到日志/管道）保持 -sS，避免写入 \r 等控制字符。
+# 探测阶段不经过这里，始终静默。
+show_progress=0
+if [[ -t 2 ]]; then
+    case ${GH_DL_NO_PROGRESS:-} in
+        ''|0|no|NO|No|false|FALSE|False) show_progress=1 ;;
+    esac
+fi
+dl_curl=()
+for _arg in "${base_curl[@]}"; do
+    [[ $_arg == -sS ]] || dl_curl+=("$_arg")
+done
+if ((show_progress)); then
+    # 去掉 -sS，恢复 curl 原生进度表（含已下载量/百分比/速度/剩余时间）。
+    # 不传 --progress-bar：窄终端下它会丢掉速度与时间列，原生表始终保留。
+    :
+else
+    dl_curl+=(-sS)
+fi
+unset _arg
+
+# 续传时 curl 在收到响应头前会先按“本地已有大小 = 总大小”打印几帧占位
+# （原生表的 0%/100% 行，或 --progress-bar 的 100.0% 行），看起来像进度
+# 回零或跳变。这里过滤掉这些前导占位帧，让进度从真实断点百分比开始；
+# 表头与 “Resuming transfer” 行原样保留。
+progress_filter() {
+    awk 'BEGIN { RS="\r"; lead=1 }
+         $0 == "" { next }
+         {
+             is_num = ($0 ~ /^[[:space:]]*[0-9]+[[:space:]]/)
+             is_bar = ($0 ~ /^[[:space:]]*#/)
+             is_ph = (is_num && (($0+0)==0 || ($0+0)==100)) \
+                  || (is_bar && $0 ~ /100\.0%$/)
+             if (lead && is_ph) next
+             if (is_num || is_bar) lead=0
+             printf "\r%s", $0; fflush()
+         }'
+}
+
+run_dl_curl() { # $@=curl 参数；续传且显示进度时过滤占位帧
+    local fifo fp rc=0 size
+    size=$(stat -c %s -- "$out" 2>/dev/null || echo 0)
+    if ((show_progress)) && ((size > 0)); then
+        fifo=$(mktemp "${TMPDIR:-/tmp}/gh-dl-prog.XXXXXX") || { "$@"; return $?; }
+        rm -f -- "$fifo"
+        if ! mkfifo -- "$fifo"; then
+            "$@"
+            return $?
+        fi
+        progress_filter <"$fifo" >&2 &
+        fp=$!
+        "$@" 2>"$fifo" || rc=$?
+        wait "$fp" || true
+        rm -f -- "$fifo"
+        return "$rc"
+    fi
+    "$@" || rc=$?
+    return "$rc"
+}
+
+# 先从 makepkg 注入的源信息里取该 URL 的校验值；环境变量可覆盖
+lookup_source_info "$url" || true
+if [[ -n ${GH_DL_SHA256:-} ]]; then
+    EXPECTED_ALGO=sha256; EXPECTED_SUM=${GH_DL_SHA256,,}
+elif [[ -n ${GH_DL_SHA512:-} ]]; then
+    EXPECTED_ALGO=sha512; EXPECTED_SUM=${GH_DL_SHA512,,}
+fi
+
+plain_source=0
+if [[ $url == http://* ]]; then
+    plain_source=1
+    log '警告：该源码使用明文 http，建议上游改为 https'
+    log "  包: ${PKG_NAME:-unknown}，源: $url"
+fi
+
+# 非 GitHub：无镜像可用，直接下载；成功后按需校验
+if [[ ! $host =~ $GH_HOST_RE ]]; then
+    log '镜像策略: 只用直连（非 GitHub 域名，无镜像可用）'
+    direct_download
+fi
+
+# 带凭据：跳过所有镜像，只走直连（日志脱敏）
+if url_has_creds "$url"; then
+    log "镜像策略: 只用直连（URL 含凭据，跳过所有镜像）：$(redact_url "$url")"
+    direct_download
+fi
+
+# 镜像策略：https 源且有校验值才允许走镜像；SKIP/无信息/明文源一律直连
+allow_mirror=1
+if ((plain_source)); then
+    allow_mirror=0
+    if [[ -n $EXPECTED_SUM ]]; then
+        mirror_reason='明文 http 源（有校验，直接下载；不使用镜像）'
+    else
+        mirror_reason='明文 http 源且校验为 SKIP（不使用镜像）'
+    fi
+elif [[ -n $EXPECTED_SUM ]]; then
+    mirror_reason="有 $EXPECTED_ALGO 校验值"
+elif ((INFO_FOUND)); then
+    allow_mirror=0
+    mirror_reason='校验值为 SKIP'
+else
+    allow_mirror=0
+    mirror_reason='未找到校验信息（非 makepkg 调用或源不在 PKGBUILD）'
+fi
+if ((allow_mirror)); then
+    log "镜像策略: 允许镜像（$mirror_reason）"
+else
+    log "镜像策略: 只用直连（$mirror_reason）"
+    if ((plain_source)) && [[ -z $EXPECTED_SUM ]]; then
+        direct_download clean || {
+            rc=$?
+            log "明文 http 源且校验为 SKIP，直连不可用（curl 退出码 $rc），无法安全重试"
+            exit "$rc"
+        }
+    fi
+    direct_download
+fi
+
+# 读取源定义
+[[ -r $SOURCES_FILE ]] || die "找不到源列表: $SOURCES_FILE（可先运行 gh-speedtest --set）"
+declare -A prefix_of=()
+declare -a conf_order=()
+while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%$'\r'}
+    [[ $line =~ ^[[:space:]]*$ ]] && continue
+    [[ $line =~ ^[[:space:]]*# ]] && continue
+    read -r name prefix _rest <<<"$line"
+    [[ -n ${name:-} && -n ${prefix:-} ]] || die "源列表格式错误: $line"
+    case $prefix in
+        -|https://*) ;;
+        http://*)
+            warn "明文源条目 $name（$prefix）：仅用于有校验值的源码，请尽快改为 https://"
+            ;;
+        *)
+            warn "忽略不支持的源 $name（$prefix）"
+            continue
+            ;;
+    esac
+    prefix_of[$name]=$prefix
+    conf_order+=("$name")
+done <"$SOURCES_FILE"
+(( ${#conf_order[@]} > 0 )) || warn "源列表中没有可用源: $SOURCES_FILE（将只走直连）"
+
+# 系统包不在下载前自动跑全量测速：每次下载都会重新探测；
+# state 只作为初始顺序参考，存在且未过期时使用。
+
+# state 只决定初始顺序；最终顺序由本次探测结果决定
+declare -a order=()
+if [[ -s $STATE_FILE ]]; then
+    while read -r name _speed; do
+        [[ -z ${name:-} || $name == \#* ]] && continue
+        [[ -n ${prefix_of[$name]+x} ]] || continue
+        order+=("$name")
+    done <"$STATE_FILE"
+fi
+for name in "${conf_order[@]}"; do
+    seen=0
+    for existing in "${order[@]:-}"; do
+        [[ $existing == "$name" ]] && { seen=1; break; }
+    done
+    ((seen)) || order+=("$name")
+done
+
+# 直连必须始终可用
+has_direct=0
+for name in "${order[@]:-}"; do
+    [[ $name == direct ]] && has_direct=1
+done
+if ((!has_direct)); then
+    order+=("direct")
+    prefix_of[direct]='-'
+fi
+
+resolve_url() {
+    local name=$1 p=${prefix_of[$1]:-}
+    if [[ -z $p || $p == - ]]; then
+        printf '%s' "$url"
+    else
+        printf '%s' "${p%/}/$url"
+    fi
+}
+
+current_size() {
+    stat -c %s -- "$out" 2>/dev/null || echo 0
+}
+
+# ---------- 探测 ----------
+
+probe_dir=$(mktemp -d "${TMPDIR:-/tmp}/gh-dl-probe.XXXXXX")
+cleanup() { rm -rf -- "$probe_dir"; }
+trap cleanup EXIT
+
+probe_offset=0
+probe_one() { # $1=源名 $2=起始偏移
+    local name=$1 offset=${2:-0}
+    local full body hdr meta rc code size speed ctype total redirects
+    local start=$offset end=$((offset + PROBE_RANGE - 1))
+    local t0 t1 elapsed_ms bytes calc_speed range_ok state reason
+    full=$(resolve_url "$name")
+    body=$probe_dir/body-$name
+    hdr=$probe_dir/hdr-$name
+    rm -f -- "$body" "$hdr"
+
+    t0=$(date +%s%N)
+    set +e
+    meta=$(/usr/bin/curl -sS -g -fL \
+        --connect-timeout "$PROBE_CONNECT_TIMEOUT" --max-time "$PROBE_SECONDS" \
+        -r "${start}-${end}" -D "$hdr" -o "$body" \
+        -w '%{http_code} %{size_download} %{speed_download} %{content_type} %{num_redirects}' \
+        "$full" 2>/dev/null)
+    rc=$?
+    set -e
+    t1=$(date +%s%N)
+    elapsed_ms=$(( (t1 - t0) / 1000000 ))
+    ((elapsed_ms > 0)) || elapsed_ms=1
+
+    read -r code size speed ctype redirects <<<"$meta"
+    bytes=${size%%.*}
+    [[ $bytes =~ ^[0-9]+$ ]] || bytes=0
+    [[ $redirects =~ ^[0-9]+$ ]] || redirects=0
+    total=$(awk '
+        tolower($1)=="content-range:"{n=split($0,a,"/"); v=a[n]; gsub(/[^0-9]/,"",v); if(v+0>t)t=v+0}
+        tolower($1)=="content-length:"{v=$2; gsub(/\r/,"",v); if(v+0>t)t=v+0}
+        END{print t+0}' "$hdr" 2>/dev/null || echo 0)
+
+    calc_speed=$(( bytes * 1000 / elapsed_ms ))
+    range_ok=0
+    [[ $code == 206 ]] && range_ok=1
+
+    # 慢不算坏：只要 HTTP 200/206 且读到了真实字节就参与排序。
+    # 判坏只留给：连接失败、HTTP 错误、空响应、HTML 错误页、超时且零字节。
+    state=ok
+    reason=''
+    if ((rc != 0 && rc != 28)); then
+        state=bad; reason="curl 退出码 $rc"
+    elif [[ ! $code =~ ^(200|206)$ ]]; then
+        state=bad; reason="HTTP $code"
+    elif ((bytes == 0)); then
+        state=bad; reason='零字节（超时/空响应）'
+    elif [[ ${ctype,,} == text/html* || ${ctype,,} == application/xhtml* ]]; then
+        state=bad; reason='HTML 错误页'
+    fi
+
+    printf '%s %s %s %s %s %s %s %s %s %s\n' \
+        "$name" "$calc_speed" "$bytes" "$elapsed_ms" "$total" \
+        "$state" "${code:-000}" "$redirects" "$range_ok" "$reason" \
+        >"$probe_dir/res-$name"
+}
+
+declare -A probe_speed=() probe_bytes=() probe_elapsed=() probe_total=() \
+    probe_state=() probe_code=() probe_redirects=() probe_range_ok=() probe_reason=()
+probe_all() { # 参数为需要探测的源名列表；使用全局 probe_offset
+    local -a list=("$@")
+    ((${#list[@]})) || return 0
+    local name s b e t st c r ro reason t0 t1
+    rm -f -- "$probe_dir"/res-* "$probe_dir"/body-* "$probe_dir"/hdr-*
+    t0=$(date +%s%N)
+    for name in "${list[@]}"; do
+        probe_one "$name" "$probe_offset" &
+    done
+    wait
+    t1=$(date +%s%N)
+    for name in "${list[@]}"; do
+        [[ -f $probe_dir/res-$name ]] || continue
+        read -r _ s b e t st c r ro reason <"$probe_dir/res-$name"
+        probe_speed[$name]=$s
+        probe_bytes[$name]=$b
+        probe_elapsed[$name]=$e
+        probe_total[$name]=$t
+        probe_state[$name]=$st
+        probe_code[$name]=$c
+        probe_redirects[$name]=$r
+        probe_range_ok[$name]=$ro
+        probe_reason[$name]=$reason
+    done
+    log "探测完成：${#list[@]} 个源，用时 $(((t1 - t0) / 1000000))ms"
+}
+
+declare -a ranked=()
+rank_sources() { # 参数为候选源名列表；ok 按速度降序，慢源用弱信号排序，零字节源保持原顺序
+    local -a list=("$@") ok=() weak=() zero=() tmp=()
+    local n
+    for n in "${list[@]}"; do
+        if [[ ${probe_state[$n]:-} == ok ]]; then
+            ok+=("$n")
+        elif (( ${probe_bytes[$n]:-0} > 0 )) \
+            && [[ ${probe_code[$n]:-000} =~ ^(200|206)$ ]] \
+            && [[ ${probe_reason[$n]:-} != *HTML* ]]; then
+            weak+=("$n")
+        else
+            zero+=("$n")
+        fi
+    done
+    ranked=()
+    if ((${#ok[@]})); then
+        mapfile -t tmp < <(
+            for n in "${ok[@]}"; do
+                printf '%s %s\n' "${probe_speed[$n]}" "$n"
+            done | sort -s -k1,1nr -k2,2 | awk '{print $2}'
+        )
+        ranked+=("${tmp[@]}")
+    fi
+    if ((${#weak[@]})); then
+        mapfile -t tmp < <(
+            for n in "${weak[@]}"; do
+                printf '%s %s %s\n' "${probe_bytes[$n]}" "${probe_elapsed[$n]}" "$n"
+            done | sort -s -k1,1nr -k2,2n | awk '{print $3}'
+        )
+        ranked+=("${tmp[@]}")
+    fi
+    if ((${#zero[@]})); then
+        ranked+=("${zero[@]}")
+    fi
+
+    for n in "${ranked[@]}"; do
+        if [[ ${probe_state[$n]:-} == ok ]]; then
+            log "探测 $n: HTTP ${probe_code[$n]:-000} 重定向${probe_redirects[$n]:-0} ${probe_bytes[$n]:-0}B/${probe_elapsed[$n]:-0}ms = ${probe_speed[$n]:-0} B/s（总计 ${probe_total[$n]:-0}B，range=${probe_range_ok[$n]:-0}）"
+        elif (( ${probe_bytes[$n]:-0} > 0 )); then
+            log "探测 $n: 弱信号 ${probe_bytes[$n]}B/${probe_elapsed[$n]}ms（${probe_reason[$n]:-原因未知}）"
+        else
+            log "探测 $n: 不可用（${probe_reason[$n]:-原因未知}）"
+        fi
+    done
+}
+
+# 期望大小只信任有效探测（ok），避免把 HTML 错误页的 Content-Length 当成文件大小
+expected=''
+for name in "${order[@]}"; do
+    [[ ${probe_state[$name]:-} == ok ]] || continue
+    t=${probe_total[$name]:-0}
+    if [[ $t =~ ^[0-9]+$ ]] && ((t > ${expected:-0})); then
+        expected=$t
+    fi
+done
+[[ $expected =~ ^[1-9][0-9]*$ ]] || expected=''
+
+is_complete() {
+    [[ -n $expected && -f $out ]] || return 1
+    [[ $(current_size) == "$expected" ]]
+}
+
+# ---------- 下载 ----------
+
+download_from() { # $1=源名 $2=降速阈值（0 表示不限速）
+    local name=$1 limit=$2 full rc resp_type=''
+    full=$(resolve_url "$name")
+    printf '%s' "$name" >"$out.gh-dl-source"
+    log "$name 下载: $full"
+
+    local have
+    have=$(current_size)
+    ((have > 0)) && log "$name 从已有 $have 字节处续传"
+
+    # 不传 curl --retry：重试由外层选源循环完成，保证每次尝试都用新的
+    # curl 进程从当前断点续传，进度条不会在重试时回零。
+    rc=0
+    if ((limit > 0)); then
+        resp_type=$(run_dl_curl "${dl_curl[@]}" --connect-timeout "$MIRROR_CONNECT_TIMEOUT" \
+            --speed-limit "$limit" --speed-time "$SLOW_SECONDS" \
+            -C - -o "$out" -w '%{content_type}' "$full") || rc=$?
+    else
+        resp_type=$(run_dl_curl "${dl_curl[@]}" --connect-timeout "$CONNECT_TIMEOUT" \
+            -C - -o "$out" -w '%{content_type}' "$full") || rc=$?
+    fi
+
+    # 没有可信总大小时，至少拒绝 HTML 错误页
+    if ((rc == 0)) && [[ -z $expected && ${resp_type,,} == text/html* ]]; then
+        log "$name 返回 HTML 内容，判定失败"
+        rm -f -- "$out" "$out.gh-dl-source"
+        return 1
+    fi
+    if ((rc == 0)) && [[ -n $expected ]] && ! is_complete; then
+        log "$name 返回大小不符（期望 $expected，实际 $(current_size)），清除可能污染的内容"
+        rm -f -- "$out" "$out.gh-dl-source"
+        return 1
+    fi
+    return "$rc"
+}
+
+# 初始探测：如果已有断点，从断点位置探测，避免重复读取
+probe_offset=$(current_size)
+probe_all "${order[@]}"
+rank_sources "${order[@]}"
+
+declare -A tries=() hard_bad=()
+reprobes=0
+force_direct=0
+last_rc=1
+
+while :; do
+    next=''
+    for name in "${ranked[@]}"; do
+        [[ -n ${hard_bad[$name]:-} ]] && continue
+        (( ${tries[$name]:-0} < 2 )) || continue
+        next=$name
+        break
+    done
+    [[ -n $next ]] || break
+
+    if [[ -n $expected ]] && is_complete; then
+        finish_success "$next 对应的文件已完整，跳过下载"
+    fi
+
+    tries[$next]=$(( ${tries[$next]:-0} + 1 ))
+    speed=${probe_speed[$next]:-0}
+    limit=$(( speed * SLOW_RATIO / 100 ))
+    ((limit < MIN_SPEED)) && limit=$MIN_SPEED
+    if [[ ${probe_state[$next]:-} != ok ]]; then
+        limit=0
+        log "选择源: $next（探测失败，不限速尝试）"
+    else
+        log "选择源: $next（探测 ${speed} B/s，降速阈值 ${limit} B/s）"
+    fi
+
+    if download_from "$next" "$limit"; then
+        rc=0
+    else
+        rc=$?
+    fi
+    last_rc=$rc
+
+    if ((rc == 0)); then
+        if verify_checksum; then
+            finish_success "$next 下载完成" verified
+        else
+            log "$next 校验失败，已清理；改为只用直连重试一次"
+            force_direct=1
+            break
+        fi
+    fi
+
+    if ((rc == 28)); then
+        log "$next 下载中途降速"
+        if ((reprobes < MAX_ROUNDS)); then
+            reprobes=$((reprobes + 1))
+            re=()
+            for name in "${order[@]}"; do
+                [[ -n ${hard_bad[$name]:-} ]] && continue
+                re+=("$name")
+            done
+            log "重新探测剩余 ${#re[@]} 个源（第 $reprobes 轮，从当前位置 $(current_size) 字节）"
+            probe_offset=$(current_size)
+            probe_all "${re[@]}"
+            rank_sources "${re[@]}"
+        fi
+    else
+        log "$next 失败（curl 退出码 $rc）"
+        hard_bad[$next]=1
+    fi
+done
+
+if ((force_direct)); then
+    log '镜像内容校验失败，改为只用直连重试一次'
+    rm -f -- "$out" "$out.gh-dl-source"
+    last_rc=0
+    download_from direct 0 || last_rc=$?
+    if ((last_rc == 0)); then
+        finish_success 'direct 下载完成'
+    fi
+    log "直连重试仍失败（curl 退出码 $last_rc）"
+    rm -f -- "$out" "$out.gh-dl-source"
+    exit "$last_rc"
+fi
+
+# 所有源都不可用：回退直连，直连也失败才算失败
+log '所有源均不可用，回退直连（不限速）'
+if download_from direct 0; then
+    last_rc=0
+else
+    last_rc=$?
+fi
+if ((last_rc == 0)); then
+    finish_success 'direct 下载完成'
+fi
+
+# 续传失败后清空，再全新下一次
+rm -f -- "$out" "$out.gh-dl-source"
+if download_from direct 0; then
+    last_rc=0
+else
+    last_rc=$?
+fi
+if ((last_rc == 0)); then
+    finish_success 'direct 下载完成'
+fi
+
+log "直连也失败（curl 退出码 $last_rc），已清理部分文件"
+rm -f -- "$out" "$out.gh-dl-source"
+exit "$last_rc"
