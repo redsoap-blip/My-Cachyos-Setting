@@ -168,7 +168,7 @@ bash ~/Downloads/apply-fonts.sh --local-fonts ~/backup/fonts   # 额外导入本
 bash ~/Downloads/apply-fonts.sh --no-install --no-desktop --no-cache   # 只写 fonts.conf
 ```
 
-加 `-y` 可跳过菜单直接应用。不要 `sudo` 整个脚本；需要装包时会自动调用 `sudo`（`-y` 同时免询问）。
+加 `-y` 可跳过菜单并免询问直接应用；不要 `sudo` 整个脚本，装包时脚本会自己调用 `sudo`。
 
 ### 注意
 
