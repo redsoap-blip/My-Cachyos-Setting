@@ -101,13 +101,15 @@ pacman 会删除本包拥有的 `/usr/bin`、`/usr/lib/gh-mirror`、`/etc/gh-mir
 
 ### 一键安装（新系统）
 
-在普通用户终端里粘贴这一行即可（**不要加 sudo**）：
+在普通用户终端里粘贴即可（**不要加 sudo**）。
+
+**安装方法一**（直接下载脚本）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/redsoap-blip/My-Cachyos-Setting/main/fonts/apply-fonts.sh -o /tmp/apply-fonts.sh && bash /tmp/apply-fonts.sh
 ```
 
-国内 raw 不通时，改用带镜像回退的引导器（同样粘贴一次）：
+**安装方法二**（国内 raw 不通时用，带镜像回退）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/redsoap-blip/My-Cachyos-Setting/main/fonts/install.sh | bash
