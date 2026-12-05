@@ -126,8 +126,7 @@ pkexec pacman -R github-mirror-dl   # 或 sudo pacman -R github-mirror-dl
 curl -fsSL https://raw.githubusercontent.com/redsoap-blip/My-Cachyos-Setting/main/fonts/install.sh | bash
 ```
 
-引导器会先补上 `fontconfig`，再依次从 GitHub raw / jsDelivr / gh-proxy 下载 `apply-fonts.sh` 到临时文件后执行。
-它不会占用 stdin，也不需要你手动 `chmod +x`。
+引导器会自动补上 `fontconfig`，并下载 `apply-fonts.sh` 执行。
 
 不带参数即完整安装（装包 + 写配置 + 刷缓存 + 验证），没有 `--install` 开关。
 参数会原样转发给 `apply-fonts.sh`：
