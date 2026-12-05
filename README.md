@@ -107,14 +107,13 @@ pacman 会删除本包拥有的 `/usr/bin`、`/usr/lib/gh-mirror`、`/etc/gh-mir
 curl -fsSL https://raw.githubusercontent.com/redsoap-blip/My-Cachyos-Setting/main/fonts/apply-fonts.sh -o /tmp/apply-fonts.sh && bash /tmp/apply-fonts.sh
 ```
 
-**安装方法二**（国内 raw 不通时用，带镜像回退）：
+国内 raw 不通时，改用带镜像回退的引导器（方法一的备选，同样粘贴一次）：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/redsoap-blip/My-Cachyos-Setting/main/fonts/install.sh | bash
 ```
 
-运行后会先出现菜单，选"完整应用"会显示备份路径并二次确认；想跳过菜单直接应用，在命令末尾加 `-y`。
-脚本会按需自动安装 `fontconfig` 和缺失字体包，没有 `--install` 开关。
+运行后会先出现菜单，选"完整应用"会显示备份路径并二次确认；脚本会按需自动安装 `fontconfig` 和缺失字体包，没有 `--install` 开关。加 `-y` 可跳过菜单并免询问直接应用；不要 `sudo` 整个脚本，装包时脚本会自己调用 `sudo`。
 
 引导器支持参数转发：
 
@@ -127,6 +126,19 @@ curl -fsSL .../install.sh | FONTS_REF=<commit> bash
 ```
 
 > `FONTS_REF` 只固定引导器下载的脚本；短命令想固定版本，把 URL 里的 `main` 换成同一个 commit。
+
+**安装方法二**（已下载脚本）：
+
+从 GitHub 点 **Download raw file** 保存后直接运行即可，无需 clone，也无需 `chmod +x`：
+
+```bash
+bash ~/Downloads/apply-fonts.sh                  # 先显示菜单，选完整应用后确认再执行
+bash ~/Downloads/apply-fonts.sh --dry-run        # 只打印将要做什么，不修改任何东西
+bash ~/Downloads/apply-fonts.sh --check          # 只检查当前状态
+bash ~/Downloads/apply-fonts.sh --restore        # 回滚到最近一次 fonts.conf 备份
+bash ~/Downloads/apply-fonts.sh --local-fonts ~/backup/fonts   # 额外导入本地字体到 ~/.local/share/fonts
+bash ~/Downloads/apply-fonts.sh --no-install --no-desktop --no-cache   # 只写 fonts.conf
+```
 
 ### 它做什么
 
@@ -152,21 +164,6 @@ curl -fsSL .../install.sh | FONTS_REF=<commit> bash
 
 非 Arch 系统也能运行，只是不会自动装包：请自行确认系统里有
 `Noto Sans`、`Noto Sans CJK`、`Noto Color Emoji`、`DejaVu Sans`、`Noto Sans Symbols 2`。
-
-### 用法（已下载脚本）
-
-从 GitHub 点 **Download raw file** 保存后直接运行即可，无需 clone，也无需 `chmod +x`：
-
-```bash
-bash ~/Downloads/apply-fonts.sh                  # 先显示菜单，选完整应用后确认再执行
-bash ~/Downloads/apply-fonts.sh --dry-run        # 只打印将要做什么，不修改任何东西
-bash ~/Downloads/apply-fonts.sh --check          # 只检查当前状态
-bash ~/Downloads/apply-fonts.sh --restore        # 回滚到最近一次 fonts.conf 备份
-bash ~/Downloads/apply-fonts.sh --local-fonts ~/backup/fonts   # 额外导入本地字体到 ~/.local/share/fonts
-bash ~/Downloads/apply-fonts.sh --no-install --no-desktop --no-cache   # 只写 fonts.conf
-```
-
-加 `-y` 可跳过菜单并免询问直接应用；不要 `sudo` 整个脚本，装包时脚本会自己调用 `sudo`。
 
 ### 注意
 
