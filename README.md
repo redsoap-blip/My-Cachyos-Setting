@@ -97,7 +97,7 @@ pacman 会删除本包拥有的 `/usr/bin`、`/usr/lib/gh-mirror`、`/etc/gh-mir
 
 ## fonts/apply-fonts.sh
 
-### 一键安装（新系统）
+### 安装
 
 在普通用户终端里粘贴即可（**不要加 sudo**）。
 
