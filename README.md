@@ -113,7 +113,7 @@ curl -fsSL https://raw.githubusercontent.com/redsoap-blip/My-Cachyos-Setting/mai
 curl -fsSL https://raw.githubusercontent.com/redsoap-blip/My-Cachyos-Setting/main/fonts/install.sh | bash
 ```
 
-运行后会先出现菜单，选"完整应用"会显示备份路径并二次确认；脚本会按需自动安装 `fontconfig` 和缺失字体包，没有 `--install` 开关。加 `-y` 可跳过菜单并免询问直接应用；不要 `sudo` 整个脚本，装包时脚本会自己调用 `sudo`。
+运行后会先出现菜单，选"完整应用"会显示备份路径并二次确认；脚本会按需自动安装 `fontconfig` 和缺失字体包。加 `-y` 可跳过菜单并免询问直接应用；不要 `sudo` 整个脚本，装包时脚本会自己调用 `sudo`。
 
 引导器支持参数转发：
 
