@@ -5,7 +5,7 @@
 | 子目录 | 作用 |
 | --- | --- |
 | [`github-mirror-dl/`](github-mirror-dl/) | 让 `paru` / `makepkg` 构建时从 GitHub 下载源码和发布包走镜像，解决直连只有几十 KB/s 甚至卡死的问题 |
-| [`fonts/`](fonts/) | `apply-fonts.sh`：一键配置 fontconfig / KDE / GTK 的 Noto 字体方案，含中日韩分派与符号回退 |
+| [`fonts/`](fonts/) | `install.sh` 一行命令引导器 + `apply-fonts.sh`：一键配置 fontconfig / KDE / GTK 的 Noto 字体方案，含中日韩分派与符号回退 |
 | [`fluxdown/`](fluxdown/) | FluxDown 下载管理器的安装指引：AUR 一行命令、便携 tar.gz 手动安装、依赖清单 |
 
 ---
@@ -117,6 +117,31 @@ pkexec pacman -R github-mirror-dl   # 或 sudo pacman -R github-mirror-dl
 ---
 
 ## fonts/apply-fonts.sh
+
+### 一键安装（新系统）
+
+在普通用户终端里粘贴这一行即可（**不要加 sudo**）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/redsoap-blip/My-Cachyos-Setting/main/fonts/install.sh | bash
+```
+
+引导器会先补上 `fontconfig`，再依次从 GitHub raw / jsDelivr / gh-proxy 下载 `apply-fonts.sh` 到临时文件后执行。
+它不会占用 stdin，也不需要你手动 `chmod +x`。
+
+参数会原样转发给 `apply-fonts.sh`：
+
+```bash
+curl -fsSL .../install.sh | bash -s -- --check          # 只检查
+curl -fsSL .../install.sh | bash -s -- --dry-run        # 只预览
+curl -fsSL .../install.sh | bash -s -- --local-fonts ~/backup/fonts
+curl -fsSL .../install.sh | FONTS_REF=<commit> bash     # 固定版本，结果可复现
+```
+
+> 想先审阅再执行，可以拆成两步（仍然只粘贴一次）：
+> `curl -fsSL .../install.sh -o /tmp/install-fonts.sh && bash /tmp/install-fonts.sh`
+>
+> `FONTS_REF` 只固定被下载的 `apply-fonts.sh`；要连引导器本身也锁定，请把第一条命令里的 `main` 一并换成同一个 commit。
 
 ### 它做什么
 
