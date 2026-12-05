@@ -45,5 +45,5 @@ done
 head -n1 "$TMP" | grep -q '^#!/usr/bin/env bash' || die "三条下载线路都失败了，请检查网络或 FONTS_REF。"
 
 # 必须用「文件」而不是管道执行：这样内层脚本的 stdin 仍是终端，
-# 交互与 sudo 都正常；-y 跳过装包询问，剩余参数原样转发。
-bash "$TMP" -y "$@"
+# 交互与 sudo 都正常；默认会先显示菜单，想跳过菜单可自行传 -y，其余参数原样转发。
+bash "$TMP" "$@"

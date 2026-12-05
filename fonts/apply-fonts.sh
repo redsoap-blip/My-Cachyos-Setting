@@ -4,7 +4,8 @@
 #
 # 适用：CachyOS / Arch Linux（其他发行版只写配置，不自动装包）
 # 保存为任意文件后直接运行，无需 clone 仓库，也无需 chmod +x：
-#   bash apply-fonts.sh                 # 安装缺失字体包 + 写入配置 + 刷新缓存 + 验证
+#   bash apply-fonts.sh                 # 先显示菜单；选"完整应用"后显示备份路径并二次确认
+#   bash apply-fonts.sh -y              # 跳过菜单，直接应用（装包 + 写配置 + 刷缓存 + 验证）
 #   bash apply-fonts.sh --dry-run       # 只打印将要做什么，不修改任何东西
 #   bash apply-fonts.sh --check         # 只检查当前状态，不修改
 #   bash apply-fonts.sh --restore       # 恢复最近一次备份的 fonts.conf
@@ -12,6 +13,9 @@
 #                                    # 顺便把备份的本地字体复制到 ~/.local/share/fonts
 #   bash apply-fonts.sh --no-install --no-desktop --no-cache
 #                                    # 只写 fonts.conf
+#
+# 默认运行会进入选择菜单，避免粘贴命令就直接改动配置；-y 或显式模式参数会跳过菜单。
+# 管道 / 非交互运行没有 tty 时同样跳过菜单，按 -y 处理。
 #
 # 注意：不要用 sudo 运行整个脚本；需要装包时脚本会自己调用 sudo。
 #
@@ -75,7 +79,8 @@ apply-fonts.sh — 一键恢复当前 fontconfig / KDE / GTK 字体设置
 适用：CachyOS / Arch Linux（其他发行版只写配置，不自动装包）
 
 用法：
-  bash apply-fonts.sh                 # 安装缺失字体包 + 写入配置 + 刷新缓存 + 验证
+  bash apply-fonts.sh                 # 先显示菜单；选"完整应用"后显示备份路径并二次确认
+  bash apply-fonts.sh -y              # 跳过菜单，直接应用（装包 + 写配置 + 刷缓存 + 验证）
   bash apply-fonts.sh --dry-run       # 只打印将要做什么，不修改任何东西
   bash apply-fonts.sh --check         # 只检查当前状态，不修改
   bash apply-fonts.sh --restore       # 恢复最近一次备份的 fonts.conf
@@ -83,6 +88,9 @@ apply-fonts.sh — 一键恢复当前 fontconfig / KDE / GTK 字体设置
                                    # 顺便把备份的本地字体复制到 ~/.local/share/fonts
   bash apply-fonts.sh --no-install --no-desktop --no-cache
                                    # 只写 fonts.conf
+
+默认运行会先进入选择菜单；-y 或显式模式参数（--check / --dry-run / --restore）会跳过菜单。
+管道 / 非交互运行没有 tty 时自动按 -y 处理，不会卡住。
 
 注意：不要用 sudo 运行整个脚本；需要装包时脚本会自己调用 sudo。
 
@@ -94,7 +102,7 @@ apply-fonts.sh — 一键恢复当前 fontconfig / KDE / GTK 字体设置
   --no-install       跳过字体包安装
   --no-desktop       跳过 KDE / GTK 字体设置
   --no-cache         跳过 fc-cache -f
-  -y, --yes          安装包时不再询问
+  -y, --yes          跳过菜单直接应用，安装时也不再询问
   -h, --help         显示帮助
 USAGE
 }
@@ -122,6 +130,42 @@ done
 if [[ ! -t 0 ]] && (( ! ASSUME_YES )); then
   ASSUME_YES=1
   warn "非交互模式：自动确认安装"
+fi
+
+# 交互菜单：默认运行先选模式，选"完整应用"再显示备份路径并二次确认
+startup_menu() {
+  local choice ans
+  while true; do
+    printf '\n'
+    log "请选择操作："
+    printf '  1) 完整应用（装包 + 写配置 + 刷缓存 + 验证）\n'
+    printf '  2) 只检查当前状态\n'
+    printf '  3) 预览（dry-run，不修改）\n'
+    printf '  4) 恢复最近一次备份\n'
+    printf '  5) 退出\n'
+    read -r -p "请输入选项 [1-5]: " choice || { printf '\n'; exit 0; }
+    case "$choice" in
+      1)
+        log "即将备份：$CONFIG_FILE -> $CONFIG_FILE.bak.$STAMP"
+        warn "原配置会保留为 .bak.$STAMP，确认后才会写入新配置。"
+        read -r -p "确认应用？[y/N] " ans || ans=""
+        if [[ "$ans" =~ ^[Yy]$ ]]; then
+          return 0
+        fi
+        log "已取消，未做任何修改。"
+        exit 0
+        ;;
+      2) MODE="check"; return 0 ;;
+      3) DRY_RUN=1; return 0 ;;
+      4) MODE="restore"; return 0 ;;
+      5) log "已退出。"; exit 0 ;;
+      *) warn "无效选择：$choice，请输入 1-5" ;;
+    esac
+  done
+}
+
+if [[ "$MODE" == "apply" ]] && (( ! ASSUME_YES )) && (( ! DRY_RUN )) && [[ -t 0 ]]; then
+  startup_menu
 fi
 
 if [[ $EUID -eq 0 ]]; then

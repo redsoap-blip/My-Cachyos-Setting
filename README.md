@@ -104,7 +104,7 @@ pacman 会删除本包拥有的 `/usr/bin`、`/usr/lib/gh-mirror`、`/etc/gh-mir
 在普通用户终端里粘贴这一行即可（**不要加 sudo**）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/redsoap-blip/My-Cachyos-Setting/main/fonts/apply-fonts.sh -o /tmp/apply-fonts.sh && bash /tmp/apply-fonts.sh -y
+curl -fsSL https://raw.githubusercontent.com/redsoap-blip/My-Cachyos-Setting/main/fonts/apply-fonts.sh -o /tmp/apply-fonts.sh && bash /tmp/apply-fonts.sh
 ```
 
 国内 raw 不通时，改用带镜像回退的引导器（同样粘贴一次）：
@@ -113,7 +113,8 @@ curl -fsSL https://raw.githubusercontent.com/redsoap-blip/My-Cachyos-Setting/mai
 curl -fsSL https://raw.githubusercontent.com/redsoap-blip/My-Cachyos-Setting/main/fonts/install.sh | bash
 ```
 
-脚本会按需自动安装 `fontconfig` 和缺失字体包。不带参数即完整安装，没有 `--install` 开关。
+运行后会先出现菜单，选"完整应用"会显示备份路径并二次确认；想跳过菜单直接应用，在命令末尾加 `-y`。
+脚本会按需自动安装 `fontconfig` 和缺失字体包，没有 `--install` 开关。
 
 引导器支持参数转发：
 
@@ -157,7 +158,7 @@ curl -fsSL .../install.sh | FONTS_REF=<commit> bash
 从 GitHub 点 **Download raw file** 保存后直接运行即可，无需 clone，也无需 `chmod +x`：
 
 ```bash
-bash ~/Downloads/apply-fonts.sh                  # 安装缺失字体包 + 写配置 + 刷缓存 + 验证
+bash ~/Downloads/apply-fonts.sh                  # 先显示菜单，选完整应用后确认再执行
 bash ~/Downloads/apply-fonts.sh --dry-run        # 只打印将要做什么，不修改任何东西
 bash ~/Downloads/apply-fonts.sh --check          # 只检查当前状态
 bash ~/Downloads/apply-fonts.sh --restore        # 回滚到最近一次 fonts.conf 备份
@@ -165,7 +166,7 @@ bash ~/Downloads/apply-fonts.sh --local-fonts ~/backup/fonts   # 额外导入本
 bash ~/Downloads/apply-fonts.sh --no-install --no-desktop --no-cache   # 只写 fonts.conf
 ```
 
-不要 `sudo` 整个脚本；需要装包时会自动调用 `sudo`（可用 `-y` 免询问）。
+加 `-y` 可跳过菜单直接应用。不要 `sudo` 整个脚本；需要装包时会自动调用 `sudo`（`-y` 同时免询问）。
 
 ### 注意
 
