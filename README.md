@@ -31,8 +31,6 @@ cd My-Cachyos-Setting/gh-mirror-dl && makepkg -si
 gh-speedtest --set        # 可选：初始化 git 前缀顺序；文件下载本身每次都会探测
 ```
 
-若旧包 `github-mirror-dl` 仍在，先 `sudo pacman -R github-mirror-dl` 再装，避免两层 DLAGENTS。安装后立即生效，无需重启或重新登录。
-
 安装内容：
 
 | 路径 | 作用 |
