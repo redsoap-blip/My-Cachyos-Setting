@@ -132,12 +132,7 @@ curl -fsSL .../install.sh | FONTS_REF=<commit> bash
 从 GitHub 点 **Download raw file** 保存后直接运行即可，无需 clone，也无需 `chmod +x`：
 
 ```bash
-bash ~/Downloads/apply-fonts.sh                  # 先显示菜单，选完整应用后确认再执行
-bash ~/Downloads/apply-fonts.sh --dry-run        # 只打印将要做什么，不修改任何东西
-bash ~/Downloads/apply-fonts.sh --check          # 只检查当前状态
-bash ~/Downloads/apply-fonts.sh --restore        # 回滚到最近一次 fonts.conf 备份
-bash ~/Downloads/apply-fonts.sh --local-fonts ~/backup/fonts   # 额外导入本地字体到 ~/.local/share/fonts
-bash ~/Downloads/apply-fonts.sh --no-install --no-desktop --no-cache   # 只写 fonts.conf
+bash ~/Downloads/apply-fonts.sh
 ```
 
 ### 它做什么
