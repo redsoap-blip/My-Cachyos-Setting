@@ -1,8 +1,8 @@
 # Maintainer: honchane <local>
 pkgname=gh-mirror-dl
-pkgver=2.0.1
+pkgver=2.1.0
 pkgrel=1
-pkgdesc='makepkg GitHub 下载加速：文件探测选源 + git+https 前缀回退（系统级）'
+pkgdesc='GitHub 下载加速：文件探测选源 + git+https 前缀回退（makepkg 与手动 git）'
 arch=('any')
 url='https://github.com/'
 license=('MIT')
@@ -12,16 +12,24 @@ install=gh-mirror-dl.install
 source=('gh-dl' 'gh-speedtest' 'git' '10-gh-mirror.conf' 'sources.conf' 'README.md' 'LICENSE')
 sha256sums=('a516ca3d4d2df47f38f50229aa648176799779d190cd170c8579a9961f396ce5'
             'e9a8e0d8ae6be3720983399c61f5adfd0f6276dfb8dce2b30dc1960819e5c4e9'
-            '4c286e5019721db0776ae4f8352dfe357881d4c1ae7413356354b9cbbe268c3a'
+            '560e255ca654ea7aa0bc5ff8038cbfaaf97b1199fd2626dafa23a8cee502d6f7'
             '08bef57400e569b4b5194027ee0dd03bf3e988328440102b2bb719f5f204e360'
             'fd0ce52a11c02a005ffa3933b3354d56a9c6e8b0f5ab8000e667b10bae5b3d7f'
-            'ea96ddd8563f86c652ba0160000422a7b978655db918161c3bf522db47392560'
+            '5e9be4886abe1da1e51bda833caa9ee5eff62dd1e4de3c74906e7f693c9a7502'
             '190e3cefcb74942c53e8ca1bbad68fe40aa9625eb22878eacdfa806de2cb80ff')
 
 package() {
     install -Dm755 gh-dl "$pkgdir/usr/bin/gh-dl"
     install -Dm755 gh-speedtest "$pkgdir/usr/bin/gh-speedtest"
     install -Dm755 git "$pkgdir/usr/lib/gh-mirror/bin/git"
+    # 全局入口：PATH 中 /usr/local/bin 先于 /usr/bin，用户照常敲 git 也走 shim。
+    # 先建目录；若打包目录里已有同名文件则报错，绝不覆盖。
+    if [[ -e $pkgdir/usr/local/bin/git || -L $pkgdir/usr/local/bin/git ]]; then
+        printf '错误：%s 已存在，拒绝覆盖\n' "$pkgdir/usr/local/bin/git" >&2
+        exit 1
+    fi
+    install -dm755 "$pkgdir/usr/local/bin"
+    ln -s /usr/lib/gh-mirror/bin/git "$pkgdir/usr/local/bin/git"
     install -Dm644 10-gh-mirror.conf "$pkgdir/etc/makepkg.conf.d/10-gh-mirror.conf"
     install -Dm644 sources.conf "$pkgdir/etc/gh-mirror/sources.conf"
     install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"

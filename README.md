@@ -4,7 +4,7 @@
 
 | 子目录 | 作用 |
 | --- | --- |
-| [`gh-mirror-dl/`](gh-mirror-dl/) | 2.0.1：文件下载并行探测选源 + git+https 前缀回退，解决 GitHub 直连慢/卡死 |
+| [`gh-mirror-dl/`](gh-mirror-dl/) | 2.1.0：文件探测选源 + git+https 前缀回退 + 手动 git clone 加速，解决 GitHub 直连慢/卡死 |
 | [`fonts/`](fonts/) | `install.sh` 一行命令引导器 + `apply-fonts.sh`：一键配置 fontconfig / KDE / GTK 的 Noto 字体方案，含中日韩分派与符号回退 |
 | [`fluxdown/`](fluxdown/) | FluxDown 下载管理器的安装指引：AUR 一行命令、便携 tar.gz 手动安装、依赖清单 |
 
@@ -12,11 +12,11 @@
 
 ## gh-mirror-dl
 
-系统级 makepkg GitHub 下载加速（2.0.1）：文件下载并行探测选源，`git+https` 走前缀回退。所有用户生效，不影响手动 `git push`。
+系统级 GitHub 下载加速（2.1.0）：文件下载并行探测选源，`git+https` 走前缀回退，用户手动 `git clone/fetch` 也走镜像加速。所有用户生效，`git push` 等其他子命令不受影响。
 
 ### 它解决什么
 
-CachyOS / Arch 的 AUR 包常把源码或 release 包指向 `github.com` / `codeload.github.com`，国内直连往往只有几十 KB/s。安装后，makepkg 发起的 GitHub 下载会对所有候选源做并行短探测、选实测最快者；中途明显降速时重新探测并从断点续传。`git+https` 的 VCS 源也只拦截 makepkg 进程，按测速顺序试前缀，失败回退直连。
+CachyOS / Arch 的 AUR 包常把源码或 release 包指向 `github.com` / `codeload.github.com`，国内直连往往只有几十 KB/s。安装后，makepkg 发起的 GitHub 下载会对所有候选源做并行短探测、选实测最快者；中途明显降速时重新探测并从断点续传。`git+https` 的 VCS 源按测速顺序试前缀，失败回退直连；2.1.0 起全局 `git` 入口指向 shim，用户手动 `git clone/fetch` 同样走镜像，`push` 等其他子命令不受影响。
 
 ### 要求
 
@@ -37,7 +37,8 @@ gh-speedtest --set        # 可选：初始化 git 前缀顺序；文件下载�
 | --- | --- |
 | `/usr/bin/gh-dl` | http/https 文件下载：并行探测、选最快、降速重探测、跨源续传 |
 | `/usr/bin/gh-speedtest` | 对 `/etc/gh-mirror/sources.conf` 测速，`--set` 写运行时顺序缓存 |
-| `/usr/lib/gh-mirror/bin/git` | 只给 makepkg 用的 git+https shim（按测速顺序试前缀，失败回退直连） |
+| `/usr/lib/gh-mirror/bin/git` | git shim：makepkg 的 VCS 源与用户手动 git 共用（按测速顺序试前缀，失败回退直连） |
+| `/usr/local/bin/git` | 全局入口，软链到 `/usr/lib/gh-mirror/bin/git`；PATH 中先于 `/usr/bin`，手动 `git clone/fetch` 也走镜像 |
 | `/etc/gh-mirror/sources.conf` | 源列表：`名称 前缀`，`direct -` 表示直连 |
 | `/etc/makepkg.conf.d/10-gh-mirror.conf` | 覆盖 http/https DLAGENTS，并把 git shim 加进 makepkg 的 PATH |
 
@@ -47,14 +48,16 @@ gh-speedtest --set        # 可选：初始化 git 前缀顺序；文件下载�
 
 - 文件下载：每次并行探测 3.5 秒 / 512KB，慢但能读到真实字节的源仍参与排序；HTTP 错误、空响应、HTML 错误页、连接失败、超时零字节才判坏。
 - 中途降速：低于该源探测速度 30% 或 20KB/s 下限并持续 5 秒，重新探测剩余源，从当前断点续传切换；最终大小不符或 HTML 会清除重下。
-- git shim 只影响 makepkg：VCS 源不走 DLAGENTS，drop-in 把 shim 目录放到 makepkg 进程的 PATH 最前面，用户手动 git 不受影响；克隆成功后把 `remote.origin.url` 改回原始 URL。
+- makepkg 的 VCS 源不走 DLAGENTS：drop-in 把 shim 目录放到 makepkg 进程的 PATH 最前面；克隆成功后把 `remote.origin.url` 改回原始 URL。
+- 手动 `git clone/fetch`：全局 `/usr/local/bin/git` 软链让照常敲的 git 也走镜像，按测速顺序试前缀、失败回直连；未钉 commit 的分支/tag 同样允许镜像且不设超时；`push`、`remote`、`status`、`commit`、`pull` 等其他子命令原样透传 `/usr/bin/git`，不受影响。
+- 临时关闭：`GH_MIRROR_NO_GIT=1 git clone https://github.com/owner/repo.git` 让该次调用原样透传 `/usr/bin/git`；带凭据/签名 URL、明文 `http://`、SKIP（无校验值）、非 GitHub 域名一律只直连。
 - 合并 `GIT_CONFIG_*`：shim 在已有 `GIT_CONFIG_COUNT` 基础上追加，不覆盖调用方注入的 git 配置。
 
 ### 安全策略
 
 - 只有「https 源码 + 有校验值（非 SKIP）」才允许走镜像；镜像内容校验失败会清理，并只用直连重试一次。
 - 校验值为 `SKIP`、无校验信息、明文 `http://` 源码、URL 或参数带凭据（token / 签名等）都只走直连，并在日志写明原因，日志中的凭据会脱敏。
-- git shim 同样只对「钉死 commit（pinned）」的 VCS 源启用镜像；未钉 commit、明文 http、带凭据一律直连。
+- git shim：makepkg 的 VCS 源只对「钉死 commit（pinned）」启用镜像；用户手动 clone/fetch 因显式调用允许未钉 commit；明文 http、带凭据一律直连。
 - `git://` 与 SSH 源不做改写。
 
 ### 验证
@@ -76,6 +79,12 @@ cd yay-bin && makepkg -o
 git config --global --get-regexp 'url\..*insteadOf'   # 应无输出
 GIT_TRACE=1 git ls-remote https://github.com/octocat/Hello-World.git 2>&1 | grep remote-https
 # 应显示 https://github.com/...，而不是反代前缀
+
+# 5. 手动 git clone 也走镜像加速（stderr 出现 -> [git] 前缀尝试日志；失败会自动回直连）
+git clone https://github.com/octocat/Hello-World.git /tmp/gh-mirror-manual-test
+
+# 6. 单次强制直连：原样透传 /usr/bin/git，不产生 shim 日志
+GH_MIRROR_NO_GIT=1 git clone https://github.com/octocat/Hello-World.git /tmp/gh-mirror-direct-test
 ```
 
 ### 卸载
@@ -84,12 +93,13 @@ GIT_TRACE=1 git ls-remote https://github.com/octocat/Hello-World.git 2>&1 | grep
 sudo pacman -R gh-mirror-dl
 ```
 
-pacman 会删除本包拥有的 `/usr/bin`、`/usr/lib/gh-mirror`、`/etc/gh-mirror` 和 drop-in；该 drop-in 未列入 `backup=`，不会留下 `.pacsave`。用户运行时缓存（`$XDG_RUNTIME_DIR/gh-mirror-<uid>`）不是系统配置，注销/重启后自动消失。
+pacman 会删除本包拥有的 `/usr/bin`、`/usr/lib/gh-mirror`、软链 `/usr/local/bin/git`、`/etc/gh-mirror` 和 drop-in，之后 `git` 恢复为 `/usr/bin/git`；该 drop-in 未列入 `backup=`，不会留下 `.pacsave`。用户运行时缓存（`$XDG_RUNTIME_DIR/gh-mirror-<uid>`）不是系统配置，注销/重启后自动消失。
 
 ### 已知边界
 
 - `git+https` 的前缀能力取决于反代是否支持 Git smart HTTP；不支持会自动回退直连。
 - `git://` 和 SSH 源不做改写。
+- 手动模式下镜像失败要等连接超时才回退直连；可用 `GH_MIRROR_NO_GIT=1` 强制直连。
 - `paru` 自身克隆 AUR 仓库走 `aur.archlinux.org`，不在处理范围。
 - 镜像返回错误内容时，makepkg 的 sha256 校验会直接失败并中止，不会静默装错包。
 

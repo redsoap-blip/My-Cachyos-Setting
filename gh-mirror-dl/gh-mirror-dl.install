@@ -1,15 +1,21 @@
 post_install() {
     cat <<'EOF'
-==> gh-mirror-dl 2.0.1 已安装
+==> gh-mirror-dl 2.1.0 已安装
     /usr/bin/gh-dl                 文件下载器（http/https）
     /usr/bin/gh-speedtest          测速与顺序缓存
-    /usr/lib/gh-mirror/bin/git     makepkg 的 git+https shim
+    /usr/lib/gh-mirror/bin/git     git shim（makepkg 与用户手动 git）
+    /usr/local/bin/git -> /usr/lib/gh-mirror/bin/git
+                                   全局入口：照常敲 git clone/fetch 也走反代加速
     /etc/gh-mirror/sources.conf    源列表
     /etc/makepkg.conf.d/10-gh-mirror.conf
 
 建议首次执行一次（写入当前用户的运行时状态，不落系统配置）：
     gh-speedtest --set
 
+手动 git 只想直连时：
+    GH_MIRROR_NO_GIT=1 git clone https://github.com/...   # 一键透传 /usr/bin/git
+
+push 与其他子命令不受影响；带凭据、SKIP、明文 http、非 GitHub 仍只直连。
 如仍装着旧的 github-mirror-dl，请先 pacman -R github-mirror-dl，避免两层 DLAGENTS。
 EOF
 }
@@ -18,11 +24,33 @@ post_upgrade() {
     post_install
 }
 
+# 安装/升级前检查全局入口：若目标位置已有他人文件则中止，绝不覆盖。
+__gh_mirror_check_git_link() {
+    local target=/usr/local/bin/git
+    if [[ -e $target || -L $target ]]; then
+        if [[ -L $target && $(readlink "$target") == /usr/lib/gh-mirror/bin/git ]]; then
+            return 0
+        fi
+        echo "==> 错误：$target 已存在且不是本包的软链，拒绝覆盖" >&2
+        return 1
+    fi
+    return 0
+}
+
+pre_install() {
+    __gh_mirror_check_git_link
+}
+
+pre_upgrade() {
+    __gh_mirror_check_git_link
+}
+
 pre_remove() {
     cat <<'EOF'
 ==> 正在移除 gh-mirror-dl
     将删除 /usr/bin/gh-dl、/usr/bin/gh-speedtest、/usr/lib/gh-mirror、
-    /etc/gh-mirror 和 /etc/makepkg.conf.d/10-gh-mirror.conf。
+    本包拥有的软链 /usr/local/bin/git（由 pacman 自动移除）、/etc/gh-mirror
+    和 /etc/makepkg.conf.d/10-gh-mirror.conf。移除后 git 恢复为 /usr/bin/git。
     用户运行时缓存位于 $XDG_RUNTIME_DIR/gh-mirror-<uid>（或 /tmp/gh-mirror-<uid>），
     重启/注销后自动消失；如需立即清理，可手动删除该目录。
 EOF

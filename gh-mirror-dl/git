@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# gh-mirror git shim — 只用于 makepkg 的 git+https 源
+# gh-mirror-dl git shim
 #
-# makepkg 的 VCS 源不走 DLAGENTS，而是直接调用 git clone/fetch。
-# 系统包的 /etc/makepkg.conf.d/10-gh-mirror.conf 会把本目录放到 PATH 最前面，
-# 因此只有 makepkg 及其子进程会用到这个 shim；用户手动 git 不受影响。
+# 两种模式：
+#   makepkg 模式：GH_MIRROR_SOURCE_INFO 由 10-gh-mirror.conf 注入，只镜像钉死 commit
+#                 的 git+https 源，默认 30s 超时（GH_GIT_TIMEOUT 可覆盖）。
+#   手动模式：未设置 GH_MIRROR_SOURCE_INFO（用户自己敲 git），允许镜像任意 GitHub
+#             HTTPS URL（含未钉 commit），理由：用户显式使用 git；默认不设超时，
+#             避免大仓库被 30s 切断。GH_MIRROR_NO_GIT=1 一键透传真实 git。
 #
-# 策略：按 gh-speedtest --set 的速度顺序尝试各前缀，失败回退直连；
-# 克隆成功后把 remote.origin.url 改回原始 URL，保证 makepkg 的仓库一致性检查通过。
+# 安全边界：仅 GitHub HTTPS；带 token/签名、明文 http、非 GitHub 全部直连。
+# push / remote / status / pull 等所有其他子命令原样 exec /usr/bin/git，绝不改写。
 set -euo pipefail
 
 REAL_GIT=/usr/bin/git
@@ -14,7 +17,14 @@ CONF_DIR=${GH_MIRROR_DIR:-/etc/gh-mirror}
 SOURCES_FILE=$CONF_DIR/sources.conf
 STATE_DIR=${GH_MIRROR_STATE_DIR:-${XDG_RUNTIME_DIR:-/tmp}/gh-mirror-${UID}}
 STATE_FILE=${GH_MIRROR_STATE:-$STATE_DIR/state}
-GIT_TIMEOUT=${GH_GIT_TIMEOUT:-30}
+
+if [[ -n ${GH_MIRROR_SOURCE_INFO:-} ]]; then
+    MANUAL_MODE=0
+    GIT_TIMEOUT=${GH_GIT_TIMEOUT:-30}
+else
+    MANUAL_MODE=1
+    GIT_TIMEOUT=${GH_GIT_TIMEOUT:-0}
+fi
 
 log() { printf '  -> [git] %s\n' "$*" >&2; }
 
@@ -43,11 +53,17 @@ redact_url() {
     printf '%s' "$u"
 }
 
-# 从 makepkg 注入的源信息判断该 git URL 是否钉死 commit
+# 从 makepkg 注入的源信息判断该 git URL 是否钉死 commit。
+# 手动模式下没有源信息，用户显式调用 git，mutable 也允许镜像。
 VCS_POLICY=''
 VCS_REASON=''
 lookup_vcs_policy() {
     local u=$1 kind key policy frag
+    if ((MANUAL_MODE)); then
+        VCS_POLICY='mutable'
+        VCS_REASON='用户显式使用 git（手动模式），未钉 commit 也允许镜像'
+        return 0
+    fi
     VCS_POLICY='mutable'
     VCS_REASON='未找到钉死 commit 的信息'
     [[ -n ${GH_MIRROR_SOURCE_INFO:-} ]] || return 1
@@ -71,6 +87,11 @@ lookup_vcs_policy() {
 }
 
 [[ -x $REAL_GIT ]] || { log "找不到 $REAL_GIT"; exit 127; }
+
+# 一键关闭 shim：原样透传真实 git，不产生任何 shim 日志
+if [[ ${GH_MIRROR_NO_GIT:-} == 1 ]]; then
+    exec "$REAL_GIT" "$@"
+fi
 
 declare -A prefix=()
 declare -a conf_order=()
@@ -133,53 +154,167 @@ is_github_url() {
     [[ $1 =~ ^https://(github\.com|codeload\.github\.com|raw\.githubusercontent\.com|release-assets\.githubusercontent\.com|objects\.githubusercontent\.com|gist\.github\.com|gist\.githubusercontent\.com)(/|$) ]]
 }
 
-# 合并已有的 GIT_CONFIG_COUNT，不覆盖调用方注入的 git 配置
+# GIT_TIMEOUT=0 时不套 timeout（手动模式默认如此，大仓库友好）
+run_real_git() {
+    if ((GIT_TIMEOUT > 0)); then
+        timeout "$GIT_TIMEOUT" "$REAL_GIT" "$@"
+    else
+        "$REAL_GIT" "$@"
+    fi
+}
+
+# 合并已有的 GIT_CONFIG_COUNT，不覆盖调用方注入的 git 配置（-c 原样保留）
 run_rewritten() {
     local base=$1
     shift
     local n=${GIT_CONFIG_COUNT:-0}
-    timeout "$GIT_TIMEOUT" env GIT_CONFIG_COUNT=$((n + 1)) \
-        "GIT_CONFIG_KEY_$n=url.${base%/}/https://github.com/.insteadOf" \
-        "GIT_CONFIG_VALUE_$n=https://github.com/" \
-        "$REAL_GIT" "$@"
+    local -a cfg=(
+        "GIT_CONFIG_COUNT=$((n + 1))"
+        "GIT_CONFIG_KEY_$n=url.${base%/}/https://github.com/.insteadOf"
+        "GIT_CONFIG_VALUE_$n=https://github.com/"
+    )
+    if ((GIT_TIMEOUT > 0)); then
+        timeout "$GIT_TIMEOUT" env "${cfg[@]}" "$REAL_GIT" "$@"
+    else
+        env "${cfg[@]}" "$REAL_GIT" "$@"
+    fi
 }
 
 args=("$@")
 [[ ${#args[@]} -gt 0 ]] || exec "$REAL_GIT"
 
-# ---- git clone（makepkg 的 VCS 下载入口）----
-if [[ ${args[0]} == clone ]]; then
+# 跳过开头的 -c / --config-env（及 -C / --git-dir）及其值，找到子命令。
+# 用户传入的 -c 参数原样保留在 args 中，不在这里消费。
+sub=''
+sub_idx=-1
+declare -a git_dir_args=()
+i=0
+while ((i < ${#args[@]})); do
+    a=${args[$i]}
+    case $a in
+        -c|--config-env)
+            i=$((i + 2))
+            continue
+            ;;
+        -C|--git-dir|--namespace)
+            # 记下生效目录，fetch 读取 remote.origin.url 时要用
+            git_dir_args+=("$a" "${args[$((i + 1))]:-}")
+            i=$((i + 2))
+            continue
+            ;;
+        -c=*|--config-env=*|--git-dir=*|--namespace=*|--exec-path=*)
+            [[ $a == --git-dir=* || $a == --namespace=* || $a == --exec-path=* ]] && git_dir_args+=("$a")
+            i=$((i + 1))
+            continue
+            ;;
+        -*)
+            # 未识别的开头选项：保守起见整体透传
+            exec "$REAL_GIT" "$@"
+            ;;
+        *)
+            sub=$a
+            sub_idx=$i
+            break
+            ;;
+    esac
+done
+[[ -n $sub ]] || exec "$REAL_GIT" "$@"
+
+# 从子命令之后找第一个 https?:// URL
+url=''
+url_idx=-1
+find_url() {
+    local start=$1 j arg
     url=''
     url_idx=-1
-    for ((i = 1; i < ${#args[@]}; i++)); do
-        if [[ ${args[$i]} =~ ^https?:// ]]; then
-            url=${args[$i]}
-            url_idx=$i
-            break
+    for ((j = start; j < ${#args[@]}; j++)); do
+        arg=${args[$j]}
+        if [[ $arg =~ ^https?:// ]]; then
+            url=$arg
+            url_idx=$j
+            return 0
         fi
     done
-    # 明文 http 源码：不使用镜像，只走直连，并每次警告
+    return 1
+}
+
+# URL 之后最后一个非选项参数即 dest；跳过带值选项及其值。
+# 无法确定时返回空串，调用方跳过 remote 校正，避免误判。
+infer_clone_dest() {
+    local i=$((url_idx + 1)) arg v isv cand=''
+    local -a value_opts=(
+        -o --origin -b --branch --depth --template --separate-git-dir
+        --reference --upload-pack -c --config-env --config --work-tree
+        --git-dir -C --shallow-since --shallow-exclude --filter --jobs -j
+        --server-option --recurse-submodules --ref-format
+    )
+    for ((; i < ${#args[@]}; i++)); do
+        arg=${args[$i]}
+        case $arg in
+            --*=*)
+                continue
+                ;;
+            -*)
+                isv=0
+                for v in "${value_opts[@]}"; do
+                    [[ $arg == "$v" ]] && { isv=1; break; }
+                done
+                if ((isv)); then
+                    if ((i + 1 >= ${#args[@]})); then
+                        printf ''
+                        return 0
+                    fi
+                    i=$((i + 1))
+                fi
+                continue
+                ;;
+            *)
+                cand=$arg
+                ;;
+        esac
+    done
+    printf '%s' "$cand"
+}
+
+# 克隆成功后 best-effort 校正：仅当 origin 与原始 URL 不同才改回
+fix_origin_url() {
+    local dest=$1 cur
+    [[ -n $dest ]] || return 0
+    cur=$("$REAL_GIT" -C "$dest" remote get-url origin 2>/dev/null || true)
+    [[ -n $cur && $cur != "$url" ]] || return 0
+    if "$REAL_GIT" -C "$dest" remote set-url origin "$url"; then
+        log '已将 remote.origin.url 校正回原始 URL'
+    else
+        log '警告：无法校正 remote.origin.url，请手动检查'
+    fi
+}
+
+# ---- git clone ----
+if [[ $sub == clone ]]; then
+    find_url $((sub_idx + 1)) || true
+    # 明文 http：不使用镜像，只走直连，并每次警告
     if [[ $url == http://* ]]; then
         log '警告：该源码使用明文 http，建议上游改为 https；只用直连'
+        exec "$REAL_GIT" "${args[@]}"
+    fi
+    # 凭据检查先于域名检查：带 userinfo 的 GitHub URL 也要写明直连理由并脱敏
+    if url_has_creds "$url" || args_have_creds "${args[@]}"; then
+        log "镜像策略: 只用直连（URL 或参数含凭据，跳过所有镜像）：$(redact_url "$url")"
         exec "$REAL_GIT" "${args[@]}"
     fi
     if [[ -z $url ]] || ! is_github_url "$url"; then
         exec "$REAL_GIT" "${args[@]}"
     fi
-    if url_has_creds "$url" || args_have_creds "${args[@]}"; then
-        log "镜像策略: 只用直连（URL 或参数含凭据，跳过所有镜像）：$(redact_url "$url")"
-        exec "$REAL_GIT" "${args[@]}"
-    fi
     lookup_vcs_policy "$url" || true
-    if [[ $VCS_POLICY != pinned ]]; then
+    if [[ $VCS_POLICY != pinned ]] && ((!MANUAL_MODE)); then
         log "镜像策略: 只用直连（$VCS_REASON）"
         exec "$REAL_GIT" "${args[@]}"
     fi
     log "镜像策略: 允许镜像（$VCS_REASON）"
 
     dest=''
-    if ((url_idx + 1 < ${#args[@]})); then
-        dest=${args[$((url_idx + 1))]}
+    if ((url_idx >= 0)); then
+        dest=$(infer_clone_dest)
     fi
     created=0
     [[ -n $dest && -e $dest ]] || created=1
@@ -194,8 +329,9 @@ if [[ ${args[0]} == clone ]]; then
         p=${prefix[$name]:-}
         if [[ $name == direct || $p == - ]]; then
             log "克隆尝试 direct: $(redact_url "$url")"
-            if timeout "$GIT_TIMEOUT" "$REAL_GIT" "${args[@]}"; then
+            if run_real_git "${args[@]}"; then
                 log 'direct 克隆成功'
+                fix_origin_url "$dest"
                 exit 0
             else
                 rc=$?
@@ -211,9 +347,7 @@ if [[ ${args[0]} == clone ]]; then
         for ((a = 1; a <= attempts; a++)); do
             log "克隆尝试 $name: $(redact_url "$full")（第 $a 次）"
             if run_rewritten "$p" "${args[@]}"; then
-                if [[ -n $dest && -d $dest ]]; then
-                    "$REAL_GIT" -C "$dest" config remote.origin.url "$url"
-                fi
+                fix_origin_url "$dest"
                 log "$name 克隆成功"
                 exit 0
             else
@@ -230,30 +364,29 @@ if [[ ${args[0]} == clone ]]; then
     exec "$REAL_GIT" "${args[@]}"
 fi
 
-# ---- git fetch（makepkg 更新裸仓库）----
-fetch_args=()
-if [[ ${args[0]} == fetch ]]; then
-    fetch_args=("${args[@]}")
-elif [[ ${args[0]} == -c && ${args[2]:-} == fetch ]]; then
-    fetch_args=("${args[@]}")
-fi
-
-if ((${#fetch_args[@]})); then
-    origin=$("$REAL_GIT" config --get remote.origin.url 2>/dev/null || true)
-    # 明文 http 源码：不使用镜像，只走直连，并每次警告
+# ---- git fetch ----
+if [[ $sub == fetch ]]; then
+    find_url $((sub_idx + 1)) || true
+    if [[ -n $url ]]; then
+        origin=$url
+    else
+        origin=$("$REAL_GIT" ${git_dir_args[@]+"${git_dir_args[@]}"} config --get remote.origin.url 2>/dev/null || true)
+    fi
+    # 明文 http：不使用镜像，只走直连，并每次警告
     if [[ $origin == http://* ]]; then
         log '警告：该源码使用明文 http，建议上游改为 https；只用直连'
+        exec "$REAL_GIT" "${args[@]}"
+    fi
+    # 凭据检查先于域名检查：带 userinfo 的 remote 也要写明直连理由并脱敏
+    if url_has_creds "$origin" || args_have_creds "${args[@]}"; then
+        log "镜像策略: 只用直连（remote.origin.url 或参数含凭据）：$(redact_url "$origin")"
         exec "$REAL_GIT" "${args[@]}"
     fi
     if [[ -z $origin ]] || ! is_github_url "$origin"; then
         exec "$REAL_GIT" "${args[@]}"
     fi
-    if url_has_creds "$origin" || args_have_creds "${args[@]}"; then
-        log "镜像策略: 只用直连（remote.origin.url 或参数含凭据）：$(redact_url "$origin")"
-        exec "$REAL_GIT" "${args[@]}"
-    fi
     lookup_vcs_policy "$origin" || true
-    if [[ $VCS_POLICY != pinned ]]; then
+    if [[ $VCS_POLICY != pinned ]] && ((!MANUAL_MODE)); then
         log "镜像策略: 只用直连（$VCS_REASON）"
         exec "$REAL_GIT" "${args[@]}"
     fi
@@ -263,7 +396,7 @@ if ((${#fetch_args[@]})); then
         p=${prefix[$name]:-}
         if [[ $name == direct || $p == - ]]; then
             log "fetch 尝试 direct: $(redact_url "$origin")"
-            if timeout "$GIT_TIMEOUT" "$REAL_GIT" "${args[@]}"; then
+            if run_real_git "${args[@]}"; then
                 log 'direct fetch 成功'
                 exit 0
             else
@@ -286,4 +419,5 @@ if ((${#fetch_args[@]})); then
     exec "$REAL_GIT" "${args[@]}"
 fi
 
+# push / remote / status / commit / pull 等其他子命令：绝不改写
 exec "$REAL_GIT" "$@"
