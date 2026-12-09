@@ -25,10 +25,27 @@ CachyOS / Arch 的 AUR 包常把源码或 release 包指向 `github.com` / `code
 
 ### 安装
 
+装好本包后，后续 `git clone` 会自动走镜像加速。首次安装时本机还没有 gh-mirror-dl 的 git shim，直接 `git clone` 是直连，按网络情况选一种：
+
+**方式一：装完后自动加速（推荐）**
+
 ```bash
 git clone https://github.com/redsoap-blip/My-Cachyos-Setting.git
 cd My-Cachyos-Setting/gh-mirror-dl && makepkg -si
 gh-speedtest --set        # 可选：初始化 git 前缀顺序；文件下载本身每次都会探测
+```
+
+**方式二：首次克隆手动加速**
+
+直连慢或卡死时，可临时用反代前缀加速这次克隆；克隆后把 origin 改回 GitHub 原地址，后续 clone 才会由 2.1.0 的 shim 自动加速。
+
+```bash
+# 首次克隆可用反代加速（装完 2.1.0 后，后续 clone 会自动加速，无需再加此参数）
+git -c 'url.https://gh-proxy.org/https://github.com/.insteadOf=https://github.com/' \
+  clone https://github.com/redsoap-blip/My-Cachyos-Setting.git
+cd My-Cachyos-Setting && \
+  git remote set-url origin https://github.com/redsoap-blip/My-Cachyos-Setting.git
+cd gh-mirror-dl && makepkg -si
 ```
 
 安装内容：
