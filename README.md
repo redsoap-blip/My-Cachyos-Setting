@@ -7,6 +7,7 @@
 | [`gh-mirror-dl/`](gh-mirror-dl/) | 2.1.0：文件探测选源 + git+https 前缀回退 + 手动 git clone 加速，解决 GitHub 直连慢/卡死 |
 | [`fonts/`](fonts/) | `install.sh` 一行命令引导器 + `apply-fonts.sh`：一键配置 fontconfig / KDE / GTK 的 Noto 字体方案，含中日韩分派与符号回退 |
 | [`fluxdown/`](fluxdown/) | FluxDown 下载管理器的安装指引：AUR 一行命令、便携 tar.gz 手动安装、依赖清单 |
+| [`decky-loader/`](decky-loader/) | `decky-loader-update`：自动检查并更新 Decky Loader（Steam 的 `plugin_loader`），FluxDown 下载、校验 size + sha256、失败自动回滚 |
 
 ---
 
@@ -211,6 +212,22 @@ paru -S --needed zerx-lab-fluxdown-bin
 完整步骤、依赖清单、浏览器扩展的 Native Messaging 配置，以及
 **为什么 Arch 系不建议用 tar.gz 覆盖安装（会丢自启与桌面集成）**，见
 [`fluxdown/README.md`](fluxdown/README.md)。
+
+---
+
+## decky-loader/ —— Decky Loader 更新脚本
+
+`decky-loader-update` 查询 [SteamDeckHomebrew/decky-loader](https://github.com/SteamDeckHomebrew/decky-loader)
+最新 release，经 FluxDown 本地 JSON-RPC 下载 `PluginLoader`，校验 size 与 sha256 后安装并重启
+`plugin_loader` 服务；启动失败自动回滚到原版本。也可用 `--manual` 指定已下载的文件离线安装。
+
+```bash
+install -Dm755 decky-loader/decky-loader-update ~/.local/bin/decky-loader-update
+decky-loader-update --check     # 只检查当前版本与最新 release
+decky-loader-update             # 检查更新并安装
+```
+
+完整用法、参数、环境变量、备份与回滚说明见 [`decky-loader/README.md`](decky-loader/README.md)。
 
 ---
 

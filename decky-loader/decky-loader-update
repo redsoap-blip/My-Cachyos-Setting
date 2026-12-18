@@ -1,0 +1,608 @@
+#!/usr/bin/env bash
+# decky-loader-update —— Decky Loader 安装/更新脚本（自用版）
+#
+# 两种模式：
+#   自动模式（默认）  自己取 GitHub latest release 元数据，调用 FluxDown 的本地
+#                     aria2 兼容 JSON-RPC（http://127.0.0.1:17800/jsonrpc）投递下载任务，
+#                     下载完成后校验 size + sha256，再安装。
+#   手动模式          你自己用 FluxDown 下好文件，脚本自动发现（或 --manual <文件>），
+#                     校验 size + sha256 后安装。
+#
+# 安装逻辑（两种模式共用）：
+#   校验通过 → 备份当前二进制/版本号/systemd 单元 → 停服务 → 换二进制与版本号
+#   → 装 systemd 单元（非空且含 ExecStart 才算有效，否则用兜底单元）
+#   → daemon-reload / enable / start → 健康检查，失败自动回滚到原版本。
+#
+# 用法：
+#   decky-loader-update                 自动模式：检查更新并安装
+#   decky-loader-update --check         只查询版本/更新状态，不改动任何东西
+#   decky-loader-update --manual        手动模式：自动发现 ~/Downloads 里最新的 PluginLoader*
+#   decky-loader-update --manual FILE   手动模式：指定文件
+#   decky-loader-update --dry-run       只下载+校验，不碰服务（可与自动/手动模式组合）
+#   decky-loader-update --force         版本相同也重新安装
+#   decky-loader-update --help          显示帮助
+#
+# 环境变量：
+#   FLUXDOWN_RPC   FluxDown 本地 JSON-RPC 地址，默认 http://127.0.0.1:17800/jsonrpc
+
+set -uo pipefail
+
+readonly SELF_NAME="decky-loader-update"
+readonly REPO="SteamDeckHomebrew/decky-loader"
+readonly SERVICE="plugin_loader"
+readonly HOME_DIR="${HOME}"
+readonly HOMEBREW_DIR="${HOME_DIR}/homebrew"
+readonly SERVICES_DIR="${HOMEBREW_DIR}/services"
+readonly BIN_PATH="${SERVICES_DIR}/PluginLoader"
+readonly VERSION_FILE="${SERVICES_DIR}/.loader.version"
+readonly UNIT_PATH="/etc/systemd/system/${SERVICE}.service"
+readonly BACKUP_ROOT="${HOMEBREW_DIR}/backups"
+readonly CEF_FLAG="${HOME_DIR}/.steam/steam/.cef-enable-remote-debugging"
+readonly FLUXDOWN_RPC="${FLUXDOWN_RPC:-http://127.0.0.1:17800/jsonrpc}"
+readonly DOWNLOAD_DIR="${HOME_DIR}/Downloads"
+readonly UNIT_URL="https://raw.githubusercontent.com/${REPO}/main/dist/${SERVICE}-release.service"
+readonly FLUXDOWN_WAIT_SECS="${FLUXDOWN_WAIT_SECS:-900}"
+
+MODE="auto"
+MANUAL_FILE=""
+DRY_RUN=0
+FORCE=0
+
+# ---- 输出 ----------------------------------------------------------------
+if [[ -t 1 ]]; then
+  C_RED=$'\033[31m'; C_GREEN=$'\033[32m'; C_YELLOW=$'\033[33m'; C_BLUE=$'\033[36m'; C_OFF=$'\033[0m'
+else
+  C_RED=""; C_GREEN=""; C_YELLOW=""; C_BLUE=""; C_OFF=""
+fi
+
+info()  { printf '%s\n' "$*"; }
+step()  { printf '\n%s==>%s %s\n' "$C_BLUE" "$C_OFF" "$*"; }
+ok()    { printf '%s[OK]%s %s\n' "$C_GREEN" "$C_OFF" "$*"; }
+warn()  { printf '%s[!]%s %s\n' "$C_YELLOW" "$C_OFF" "$*"; }
+err()   { printf '%s[x]%s %s\n' "$C_RED" "$C_OFF" "$*" >&2; }
+die()   { err "$*"; exit 1; }
+
+usage() {
+  sed -n '2,27p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+# ---- 基础工具 ------------------------------------------------------------
+as_root() {
+  if [[ ${EUID} -eq 0 ]]; then "$@"; else sudo "$@"; fi
+}
+
+require_cmds() {
+  local missing=() c
+  for c in curl python3 sha256sum stat systemctl; do
+    command -v "$c" >/dev/null 2>&1 || missing+=("$c")
+  done
+  (( ${#missing[@]} == 0 )) || die "缺少必需命令: ${missing[*]}"
+}
+
+# 从 stdin 的 JSON 中取一个 python 表达式的结果
+jget() {
+  python3 -c 'import json,sys
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+try:
+    v=eval(sys.argv[1],{"d":d,"next":next,"sys":sys})
+except Exception:
+    sys.exit(1)
+if v is None: sys.exit(1)
+print(v)' "$1"
+}
+
+# ---- GitHub release 元数据 ----------------------------------------------
+detect_asset() {
+  case "$(uname -m)" in
+    aarch64|arm64) echo "PluginLoader-arm64" ;;
+    *)             echo "PluginLoader" ;;
+  esac
+}
+
+fetch_release_meta() {
+  META_ASSET="$(detect_asset)"
+  local json
+  json="$(curl -fsSL --retry 2 --connect-timeout 10 --max-time 60 \
+      "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null)" || return 1
+  [[ -n "$json" ]] || return 1
+
+  local line
+  line="$(printf '%s' "$json" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+asset=sys.argv[1]
+a=next((x for x in d.get("assets",[]) if x.get("name")==asset), None)
+if not a: sys.exit(3)
+digest=(a.get("digest") or "")
+if ":" in digest: digest=digest.split(":",1)[1]
+print("%s\t%s\t%s\t%s" % (d.get("tag_name",""), a.get("size",0), digest, a.get("browser_download_url","")))
+' "$META_ASSET")" || return 1
+
+  local tag size digest url
+  IFS=$'\t' read -r tag size digest url <<<"$line"
+  [[ -n "$tag" && -n "$url" ]] || return 1
+  META_TAG="$tag"
+  META_SIZE="$size"
+  META_DIGEST="$digest"
+  META_URL="$url"
+  return 0
+}
+
+installed_version() {
+  if [[ -f "$VERSION_FILE" ]]; then
+    tr -d '[:space:]' < "$VERSION_FILE"
+  else
+    echo ""
+  fi
+}
+
+# ---- FluxDown 本地 JSON-RPC（aria2 兼容） --------------------------------
+fluxdown_rpc() {  # $1=method $2=params(json)
+  curl -fsS --connect-timeout 2 --max-time 10 -X POST "$FLUXDOWN_RPC" \
+    -H 'content-type: application/json' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":\"${SELF_NAME}\",\"method\":\"$1\",\"params\":$2}" 2>/dev/null
+}
+
+fluxdown_probe() {
+  fluxdown_rpc aria2.getVersion '[]' | grep -q '"version"'
+}
+
+fluxdown_add_uri() {  # $1=url $2=dir $3=out -> gid
+  local payload
+  payload="$(python3 -c '
+import json,sys
+print(json.dumps({"jsonrpc":"2.0","id":"add","method":"aria2.addUri",
+                  "params":[[sys.argv[1]],{"dir":sys.argv[2],"out":sys.argv[3]}]}))' "$1" "$2" "$3")" || return 1
+  curl -fsS --connect-timeout 2 --max-time 15 -X POST "$FLUXDOWN_RPC" \
+    -H 'content-type: application/json' -d "$payload" 2>/dev/null \
+    | python3 -c 'import json,sys
+r=json.load(sys.stdin)
+print(r.get("result") or "")'
+}
+
+# 轮询任务，打印进度；0=成功 2=失败 3=超时
+fluxdown_wait() {  # $1=gid
+  local gid="$1" deadline=$(( $(date +%s) + FLUXDOWN_WAIT_SECS ))
+  local out status total done_size errcode path
+  while :; do
+    out="$(fluxdown_rpc aria2.tellStatus "[\"$gid\"]")" || { err "无法查询 FluxDown 任务状态"; return 2; }
+    IFS=$'\t' read -r status total done_size errcode path <<<"$(printf '%s' "$out" | python3 -c '
+import json,sys
+r=json.load(sys.stdin).get("result") or {}
+f=(r.get("files") or [{}])[0]
+print("%s\t%s\t%s\t%s\t%s" % (r.get("status",""), r.get("totalLength","0"),
+      r.get("completedLength","0"), r.get("errorCode","0"), f.get("path","")))')"
+
+    case "$status" in
+      complete)
+        printf '\r\033[K'
+        ok "FluxDown 下载完成：${path}"
+        [[ -n "$path" ]] && RESULT_PATH="$path"
+        return 0 ;;
+      error|removed)
+        printf '\r\033[K'
+        err "FluxDown 任务失败（status=${status}, errorCode=${errcode}）"
+        return 2 ;;
+    esac
+
+    if [[ "$total" != "0" && "$done_size" != "0" ]]; then
+      local pct=$(( done_size * 100 / total ))
+      printf '\r  下载中 %3d%%  (%s / %s)' "$pct" "$done_size" "$total"
+    else
+      printf '\r  下载中 ...'
+    fi
+
+    if (( $(date +%s) > deadline )); then
+      printf '\r\033[K'
+      err "等待 FluxDown 下载超时（${FLUXDOWN_WAIT_SECS}s）"
+      return 3
+    fi
+    sleep 1
+  done
+}
+
+# ---- 校验 ----------------------------------------------------------------
+sha256_of() { sha256sum "$1" | cut -d' ' -f1; }
+
+verify_artifact() {  # $1=file $2=expected_size $3=expected_sha256
+  local file="$1" exp_size="$2" exp_sha="$3" size sha
+  [[ -n "$file" ]] || { err "没有可校验的文件"; return 1; }
+  [[ -f "$file" ]] || { err "文件不存在：$file"; return 1; }
+  size="$(stat -c %s "$file")"
+  if (( size == 0 )); then
+    err "文件大小为 0 字节：$file"
+    return 1
+  fi
+  sha="$(sha256_of "$file")"
+  info "  文件    : $file"
+  info "  大小    : $size （期望 ${exp_size:-未知}）"
+  info "  sha256  : $sha"
+  info "  期望值  : ${exp_sha:-未知}"
+  [[ -n "$exp_size" && "$size" == "$exp_size" ]] || { err "大小不匹配，拒绝安装"; return 1; }
+  [[ -n "$exp_sha"  && "$sha"  == "$exp_sha"  ]] || { err "sha256 不匹配，拒绝安装"; return 1; }
+  ok "校验通过（size + sha256 与官方 release 元数据一致）"
+  return 0
+}
+
+# ---- systemd 单元 --------------------------------------------------------
+unit_file_ok() {  # 有效判据：非空且含 ExecStart
+  [[ -f "$1" && -s "$1" ]] && grep -q '^ExecStart=' "$1"
+}
+
+write_fallback_unit() {  # $1=输出路径
+  cat > "$1" <<EOF
+[Unit]
+Description=SteamDeck Plugin Loader
+After=network.target
+
+[Service]
+Type=simple
+User=root
+Restart=always
+ExecStart=${BIN_PATH}
+WorkingDirectory=${SERVICES_DIR}
+Environment=UNPRIVILEGED_PATH=${HOMEBREW_DIR}
+Environment=PRIVILEGED_PATH=${HOMEBREW_DIR}
+Environment=LOG_LEVEL=INFO
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+prepare_unit() {  # $1=输出路径(${HOMEBREW_FOLDER} 已替换)
+  local out="$1"
+  : > "$out"
+  if curl -fsSL --retry 2 --connect-timeout 8 --max-time 30 "$UNIT_URL" -o "$out" 2>/dev/null \
+     && unit_file_ok "$out"; then
+    sed -i "s|\${HOMEBREW_FOLDER}|${HOMEBREW_DIR}|g" "$out"
+    if unit_file_ok "$out"; then
+      ok "已取到官方 systemd 单元（非空且含 ExecStart）"
+      return 0
+    fi
+  fi
+  warn "官方 systemd 单元下载失败或无效（空文件/缺 ExecStart），改用内置兜底单元"
+  write_fallback_unit "$out"
+  unit_file_ok "$out" || { err "兜底单元生成失败"; return 1; }
+  ok "使用内置兜底 systemd 单元"
+  return 0
+}
+
+# ---- 服务与备份 ----------------------------------------------------------
+service_active() { systemctl is-active --quiet "$SERVICE"; }
+
+wait_active() {  # $1=次数, $2=间隔秒（可为小数）
+  local n="${1:-20}" i=0
+  while (( i < n )); do
+    service_active && return 0
+    sleep "${2:-0.5}"
+    ((i++))
+  done
+  return 1
+}
+
+make_backup() {
+  local ts dir
+  ts="$(date +%Y%m%d-%H%M%S)"
+  dir="${BACKUP_ROOT}/${ts}"
+  mkdir -p "$dir" || { err "无法创建备份目录：$dir"; return 1; }
+  if [[ -f "$BIN_PATH" ]]; then
+    as_root cp -f "$BIN_PATH" "${dir}/PluginLoader" || return 1
+    sha256_of "$BIN_PATH" > "${dir}/PluginLoader.sha256" 2>/dev/null || true
+  fi
+  if [[ -f "$VERSION_FILE" ]]; then
+    as_root cp -f "$VERSION_FILE" "${dir}/.loader.version" || true
+  fi
+  if [[ -f "$UNIT_PATH" ]]; then
+    as_root cp -f "$UNIT_PATH" "${dir}/plugin_loader.service" || true
+    PREV_UNIT_EXISTS=1
+  else
+    PREV_UNIT_EXISTS=0
+  fi
+  BACKUP_DIR="$dir"
+  ok "已备份到 ${dir}"
+  return 0
+}
+
+rollback() {  # $1=失败原因
+  local why="$1" failed=0
+  warn "安装失败：${why}"
+  warn "开始回滚到 ${BACKUP_DIR} 中的原版本 ..."
+  as_root systemctl stop "$SERVICE" >/dev/null 2>&1 || true
+
+  if [[ -f "${BACKUP_DIR}/PluginLoader" ]]; then
+    as_root install -m 0755 -o "$(id -un)" -g "$(id -gn)" \
+      "${BACKUP_DIR}/PluginLoader" "$BIN_PATH" || failed=1
+  else
+    warn "备份中没有二进制文件，无法还原二进制"
+    failed=1
+  fi
+  [[ -f "${BACKUP_DIR}/.loader.version" ]] && as_root cp -f "${BACKUP_DIR}/.loader.version" "$VERSION_FILE"
+
+  if [[ -f "${BACKUP_DIR}/plugin_loader.service" ]]; then
+    as_root cp -f "${BACKUP_DIR}/plugin_loader.service" "$UNIT_PATH"
+  elif [[ "${PREV_UNIT_EXISTS:-1}" == "0" ]]; then
+    as_root rm -f "$UNIT_PATH"
+  fi
+
+  as_root systemctl daemon-reload
+  if [[ "${PREV_UNIT_EXISTS:-1}" == "1" ]] || [[ -f "${BACKUP_DIR}/plugin_loader.service" ]]; then
+    as_root systemctl enable "$SERVICE" >/dev/null 2>&1 || true
+    if [[ "${PREV_WAS_ACTIVE:-1}" == "1" ]]; then
+      as_root systemctl start "$SERVICE" >/dev/null 2>&1 || true
+      if wait_active 20 0.5; then
+        ok "回滚完成，服务已恢复运行：$(installed_version)"
+      else
+        err "回滚后服务仍未启动，请手动执行: systemctl status ${SERVICE} -l"
+      fi
+    else
+      info "安装前服务本来就是停止状态，回滚后保持停止"
+    fi
+  fi
+
+  err "已停止在回滚状态，未完成新版本安装。备份保留在 ${BACKUP_DIR}"
+  (( failed == 0 )) || err "回滚过程中有步骤失败，请手动核对 ${BIN_PATH}"
+  exit 1
+}
+
+# ---- 安装（两种模式共用） ------------------------------------------------
+install_verified() {  # $1=文件 $2=目标版本
+  local file="$1" tag="$2" unit_tmp
+  unit_tmp="$(mktemp -d)/plugin_loader.service"
+
+  step "准备 systemd 单元"
+  prepare_unit "$unit_tmp" || die "systemd 单元准备失败（不影响现有服务）"
+
+  step "确认 sudo 权限（会提示输入密码）"
+  if [[ ${EUID} -ne 0 ]]; then
+    sudo -v || die "无法获取 sudo 权限，已停止，未改动现有服务"
+  fi
+
+  step "备份当前安装并停止服务"
+  if service_active; then PREV_WAS_ACTIVE=1; else PREV_WAS_ACTIVE=0; fi
+  make_backup || die "备份失败，已停止，未改动现有服务"
+  if (( PREV_WAS_ACTIVE == 1 )); then
+    as_root systemctl stop "$SERVICE" || { rollback "无法停止 ${SERVICE}"; }
+    ok "服务已停止"
+  else
+    info "服务当前未运行，跳过停止"
+  fi
+
+  step "安装新版本 ${tag}"
+  as_root install -m 0755 -o "$(id -un)" -g "$(id -gn)" "$file" "$BIN_PATH" \
+    || rollback "写入 ${BIN_PATH} 失败"
+  printf '%s\n' "$tag" | as_root tee "$VERSION_FILE" >/dev/null \
+    || rollback "写入版本文件失败"
+  ok "二进制与版本号已就位（插件目录 ${HOMEBREW_DIR}/plugins 未被改动）"
+
+  as_root cp -f "$unit_tmp" "$UNIT_PATH" || rollback "写入 systemd 单元失败"
+  as_root chmod 0644 "$UNIT_PATH"
+  rm -rf "$(dirname "$unit_tmp")"
+
+  if [[ -d "${HOME_DIR}/.steam/steam" && ! -e "$CEF_FLAG" ]]; then
+    touch "$CEF_FLAG" 2>/dev/null || warn "无法创建 ${CEF_FLAG}（Decky 需要它来注入 CEF 调试端口）"
+  fi
+
+  step "启动服务"
+  as_root systemctl daemon-reload || rollback "systemctl daemon-reload 失败"
+  as_root systemctl enable "$SERVICE" >/dev/null 2>&1 || warn "enable 失败，服务可能无法开机自启"
+  as_root systemctl start "$SERVICE" || {
+    as_root journalctl -u "$SERVICE" -n 20 --no-pager 2>/dev/null | tail -20
+    rollback "新版本启动失败"
+  }
+
+  if wait_active 30 0.5; then
+    ok "服务运行中：${SERVICE}（版本 $(installed_version)）"
+  else
+    as_root journalctl -u "$SERVICE" -n 20 --no-pager 2>/dev/null | tail -20
+    rollback "新版本启动后未进入 active 状态"
+  fi
+
+  step "完成"
+  info "  版本      : $(installed_version)"
+  info "  二进制    : ${BIN_PATH}"
+  info "  备份      : ${BACKUP_DIR}"
+  info "  服务状态  : $(systemctl is-active "$SERVICE") / $(systemctl is-enabled "$SERVICE" 2>/dev/null || echo unknown)"
+  return 0
+}
+
+# ---- 模式实现 ------------------------------------------------------------
+show_fluxdown() {
+  if fluxdown_probe; then
+    local ver
+    ver="$(fluxdown_rpc aria2.getVersion '[]' | jget 'd["result"]["version"]' 2>/dev/null)"
+    ok "FluxDown 本地 JSON-RPC 可用：${FLUXDOWN_RPC}（aria2 兼容接口 ${ver:-?}）"
+    return 0
+  fi
+  warn "FluxDown 本地 JSON-RPC 不可用：${FLUXDOWN_RPC}"
+  return 1
+}
+
+# 自动模式无法用 FluxDown 时，退回打印直链 + 唤起
+auto_fallback() {
+  warn "自动模式无法直接投递下载任务到 FluxDown，退回「打印直链 + 唤起下载」"
+  info ""
+  info "  直链：${META_URL}"
+  info "  大小：${META_SIZE}   sha256：${META_DIGEST}"
+  info ""
+  info "下载（可用 FluxDown 或浏览器另存到 ${DOWNLOAD_DIR}）完成后执行："
+  info "  ${SELF_NAME} --manual"
+  info ""
+  if [[ -t 1 ]] && command -v xdg-open >/dev/null 2>&1; then
+    info "正在唤起系统默认下载方式（FluxDown 浏览器接管/浏览器另存）..."
+    xdg-open "$META_URL" >/dev/null 2>&1 || warn "xdg-open 唤起失败，请手动打开上面的直链"
+  else
+    info "（非交互环境，不自动唤起；请手动打开上面的直链下载）"
+  fi
+  exit 3
+}
+
+mode_check() {
+  step "Decky Loader 状态检查"
+  local cur; cur="$(installed_version)"
+  info "  仓库        : ${REPO} (release)"
+  info "  已安装版本  : ${cur:-未安装}"
+  if [[ -f "$BIN_PATH" ]]; then
+    info "  当前二进制  : $(stat -c %s "$BIN_PATH") 字节  sha256=$(sha256_of "$BIN_PATH")"
+  else
+    info "  当前二进制  : ${BIN_PATH} 不存在"
+  fi
+  info "  服务状态    : $(systemctl is-active "$SERVICE" 2>/dev/null) / 开机自启 $(systemctl is-enabled "$SERVICE" 2>/dev/null || echo unknown)"
+  info "  systemd 单元: ${UNIT_PATH}$([[ -f "$UNIT_PATH" ]] && unit_file_ok "$UNIT_PATH" && echo '（有效）' || echo '（缺失或无效）')"
+
+  step "最新 release"
+  if ! fetch_release_meta; then
+    warn "无法获取 ${REPO} 最新 release 元数据（网络/API 不可用）"
+  else
+    info "  最新版本    : ${META_TAG}"
+    info "  资产        : ${META_ASSET}  ${META_SIZE} 字节"
+    info "  sha256      : ${META_DIGEST}"
+    if [[ -n "$cur" && "$cur" == "$META_TAG" ]]; then
+      ok "已是最新版本，无需更新"
+    else
+      warn "有可用更新：${cur:-未安装} → ${META_TAG}（用 ${SELF_NAME} 安装）"
+    fi
+  fi
+
+  step "FluxDown"
+  show_fluxdown || true
+
+  step "手动模式候选文件（${DOWNLOAD_DIR} 里最新的 PluginLoader*）"
+  local cand
+  cand="$(find_manual_candidate)"
+  if [[ -z "$cand" ]]; then
+    info "  未找到 PluginLoader* 文件"
+  else
+    local fsize fsha mark=""
+    fsize="$(stat -c %s "$cand")"
+    fsha="$(sha256_of "$cand")"
+    if [[ -n "${META_DIGEST:-}" && "$fsha" == "$META_DIGEST" ]]; then mark="（与最新 release 一致）"; fi
+    info "  ${cand}"
+    info "    ${fsize} 字节  sha256=${fsha} ${mark}"
+  fi
+
+  step "最近的备份"
+  if [[ -d "$BACKUP_ROOT" ]]; then
+    local latest; latest="$(find "$BACKUP_ROOT" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' 2>/dev/null | sort -nr | head -1 | cut -d' ' -f2-)"
+    if [[ -n "$latest" ]]; then
+      info "  ${latest}"
+      [[ -f "${latest}/.loader.version" ]] && info "    版本 $(tr -d '[:space:]' < "${latest}/.loader.version")"
+    else
+      info "  暂无备份"
+    fi
+  else
+    info "  暂无备份"
+  fi
+  return 0
+}
+
+find_manual_candidate() {
+  local line
+  line="$(find "$DOWNLOAD_DIR" -maxdepth 1 -type f -name 'PluginLoader*' -printf '%T@ %s %p\n' 2>/dev/null \
+          | awk '$2 > 0' | sort -nr | head -1)" || return 0
+  [[ -n "$line" ]] || return 0
+  printf '%s\n' "${line#* }" | cut -d' ' -f2-
+}
+
+mode_auto() {
+  step "获取最新 release 元数据"
+  fetch_release_meta || die "无法获取 ${REPO} 最新 release（检查网络或 GitHub API）"
+  ok "最新版本 ${META_TAG}（${META_ASSET}, ${META_SIZE} 字节）"
+
+  local cur; cur="$(installed_version)"
+  if [[ "$cur" == "$META_TAG" && $FORCE -eq 0 && $DRY_RUN -eq 0 ]]; then
+    ok "当前已是 ${META_TAG}，无需更新（如需强制重装加 --force）"
+    return 0
+  fi
+
+  step "经 FluxDown 下载"
+  if ! show_fluxdown; then
+    auto_fallback
+  fi
+  mkdir -p "$DOWNLOAD_DIR" || die "无法创建下载目录 ${DOWNLOAD_DIR}"
+
+  local out gid rc
+  # 文件名里的点会被 FluxDown 当成扩展名，重名时会变成 "name (1).ext"，这里替换掉
+  out="${META_ASSET}-${META_TAG//./_}"
+  gid="$(fluxdown_add_uri "$META_URL" "$DOWNLOAD_DIR" "$out")"
+  [[ -n "$gid" ]] || auto_fallback
+  ok "已投递到 FluxDown，任务 gid=${gid}（保存到 ${DOWNLOAD_DIR}/${out}）"
+
+  RESULT_PATH=""
+  fluxdown_wait "$gid"; rc=$?
+  if (( rc != 0 )); then
+    [[ $rc -eq 3 ]] && die "FluxDown 下载超时，请稍后用 --manual 安装（文件可能已部分下载）"
+    auto_fallback
+  fi
+
+  local file="${RESULT_PATH:-${DOWNLOAD_DIR}/${out}}"
+  step "校验下载结果"
+  verify_artifact "$file" "$META_SIZE" "$META_DIGEST" || die "下载文件校验未通过，未改动现有服务"
+
+  finish_after_verify "$file" "$META_TAG" "$cur"
+}
+
+mode_manual() {
+  step "获取最新 release 元数据（用于核对 size / sha256）"
+  fetch_release_meta || die "手动模式需要 release 元数据来核对 size 与 digest，但获取失败（检查网络）"
+  info "  最新版本 ${META_TAG}（${META_ASSET}, ${META_SIZE} 字节）"
+
+  local file="$MANUAL_FILE"
+  if [[ -z "$file" ]]; then
+    step "在 ${DOWNLOAD_DIR} 中查找最新的 PluginLoader*"
+    file="$(find_manual_candidate)"
+    [[ -n "$file" ]] || die "没有找到 PluginLoader* 文件，请用 --manual <文件路径> 指定"
+    ok "发现：${file}"
+  fi
+
+  step "校验文件"
+  verify_artifact "$file" "$META_SIZE" "$META_DIGEST" || die "手动文件校验未通过，未改动现有服务"
+
+  local cur; cur="$(installed_version)"
+  finish_after_verify "$file" "$META_TAG" "$cur"
+}
+
+finish_after_verify() {  # $1=文件 $2=目标版本 $3=当前版本
+  local file="$1" tag="$2" cur="$3"
+  if [[ $DRY_RUN -eq 1 ]]; then
+    ok "dry-run：下载与校验完成，未改动现有服务"
+    info "  将安装 : ${file}"
+    info "  目标版本: ${tag}（当前 ${cur:-未安装}）"
+    return 0
+  fi
+  if [[ "$cur" == "$tag" && $FORCE -eq 0 ]]; then
+    ok "当前已是 ${tag}，无需更新（如需强制重装加 --force）"
+    return 0
+  fi
+  install_verified "$file" "$tag"
+}
+
+# ---- 入口 ---------------------------------------------------------------
+while (( $# )); do
+  case "$1" in
+    --check)       MODE="check" ;;
+    --manual)      MODE="manual"
+                   if (( $# >= 2 )) && [[ "$2" != --* ]]; then MANUAL_FILE="$2"; shift; fi ;;
+    --manual=*)    MODE="manual"; MANUAL_FILE="${1#*=}" ;;
+    --dry-run)     DRY_RUN=1 ;;
+    --force)       FORCE=1 ;;
+    -h|--help)     usage; exit 0 ;;
+    *)             die "未知参数：$1（用 --help 查看用法）" ;;
+  esac
+  shift
+done
+
+require_cmds
+
+if [[ ${EUID} -eq 0 ]]; then
+  die "请用普通用户运行（脚本内部按需调用 sudo），不要直接用 root 运行"
+fi
+
+case "$MODE" in
+  check)  mode_check ;;
+  manual) mode_manual ;;
+  auto)   mode_auto ;;
+esac
