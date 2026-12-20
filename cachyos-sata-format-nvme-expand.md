@@ -2,13 +2,13 @@
 
 本文记录一次真实环境下的收尾操作：
 
-- 系统已从 119.2 GiB SATA SSD 克隆到 238.5 GiB NVMe。
+- 系统已从较小的 SATA SSD 克隆到容量更大的 NVMe。
 - 确认 NVMe 启动、Btrfs 子卷、快照和引导均正常。
 - 将旧 SATA SSD 格式化为独立 ext4 数据盘。
 - 将 NVMe 尾部未分配空间扩展进 GPT 分区和 Btrfs。
 - 为旧 SATA 配置 `nofail` 自动挂载。
 
-> 本文中的设备名、UUID、型号和序列号来自实际环境。你在自己的机器上操作时，必须重新核对，不要直接照抄设备名。
+> 本文中的设备名、UUID、型号、容量和序列号均为示例占位，不代表任何具体设备。你在自己的机器上操作时，必须替换为实际值并重新核对，不要直接照抄。
 
 ## 适用环境
 
@@ -45,23 +45,23 @@
 
 | 设备 | 型号 | 容量 | 用途 |
 |---|---|---:|---|
-| `/dev/sda` | ADATA SP900 | 119.2G | 旧 SATA 系统盘 |
-| `/dev/nvme0n1` | HYV256X3_HXY | 238.5G | 新 NVMe 系统盘 |
-| `/dev/nvme1n1` | KIOXIA Windows 盘 | 931.5G | Windows / 数据盘 |
-| `/dev/sdb` | USB Disk | 28.9G | CachyOS Live USB |
+| `/dev/sda` | 旧 SATA SSD（示例） | 约 120G | 旧 SATA 系统盘 |
+| `/dev/nvme0n1` | 新 NVMe SSD（示例） | 约 250G | 新 NVMe 系统盘 |
+| `/dev/nvme1n1` | 另一块 NVMe（示例） | 约 1T | Windows / 数据盘 |
+| `/dev/sdb` | 可移动磁盘（示例） | 约 32G | CachyOS Live USB |
 
 旧 SATA 的原始分区：
 
 ```text
-/dev/sda1  4G    FAT32  EFI
-/dev/sda2  115.2G Btrfs root
+/dev/sda1  4G      FAT32  EFI
+/dev/sda2  剩余空间 Btrfs root
 ```
 
 NVMe 克隆后的初始分区：
 
 ```text
-/dev/nvme0n1p1  4G    FAT32  EFI
-/dev/nvme0n1p2  115.2G Btrfs root
+/dev/nvme0n1p1  4G      FAT32  EFI
+/dev/nvme0n1p2  剩余空间 Btrfs root
 ```
 
 两个系统盘的 EFI 和 Btrfs UUID 相同，这是整盘克隆造成的。
@@ -83,12 +83,12 @@ NVMe 克隆后的初始分区：
 lsblk -o NAME,SIZE,TYPE,MODEL,SERIAL,FSTYPE,UUID,PARTUUID,MOUNTPOINT
 ```
 
-重点确认：
+重点确认（以下型号与容量仅为示例，请以你机器的实际输出为准）：
 
-- 旧 SATA 是 `ADATA SP900`，容量约 `119.2G`。
-- NVMe 是 `HYV256X3_HXY`，容量约 `238.5G`。
-- Windows 盘是 `KIOXIA`，不要写入。
-- Live USB 是 `USB Disk`，不要写入。
+- 旧 SATA 是你要格式化的那块盘，容量约 `120G`。
+- NVMe 是新系统盘，容量约 `250G`。
+- Windows 盘是另一块数据盘，不要写入。
+- Live USB 是可移动盘，不要写入。
 
 也可以查看完整文件系统签名：
 
@@ -105,13 +105,13 @@ sudo parted /dev/sda unit GiB print
 预期结果类似：
 
 ```text
-Model: ATA ADATA SP900 (scsi)
-Disk /dev/sda: 119GiB
+Model: <你的旧 SATA 型号> (scsi)
+Disk /dev/sda: <旧盘容量>GiB
 Partition Table: gpt
 
 Number  Start    End      Size     File system  Name  Flags
  1      0.00GiB  4.00GiB  4.00GiB  fat32              boot, esp
- 2      4.00GiB  119GiB   115GiB   btrfs        root
+ 2      4.00GiB  <容量>   <大小>   btrfs        root
 ```
 
 如果输出中的型号、容量或分区结构不一致，停止操作并重新确认设备名。
@@ -176,13 +176,13 @@ sudo blkid /dev/sda1
 实际结果类似：
 
 ```text
-sda1  119.2G  part  ext4  SATA-DATA  3fbc6676-7cb0-493e-aac0-fe0504bb2cd3
+sda1  <容量>  part  ext4  SATA-DATA  xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
 ```
 
-记录新的 UUID：
+记录新的 UUID（示例）：
 
 ```text
-3fbc6676-7cb0-493e-aac0-fe0504bb2cd3
+xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
 ```
 
 ## 三、扩展 NVMe 分区
@@ -221,7 +221,7 @@ sudo parted /dev/nvme0n1 unit GiB print
 ```text
 Number  Start    End      Size     File system  Name  Flags
  1      0.00GiB  4.00GiB  4.00GiB  fat32              boot, esp
- 2      4.00GiB  119GiB   115GiB   btrfs        root
+ 2      4.00GiB  <容量>   <大小>   btrfs        root
 ```
 
 ### 2. 查看 Btrfs 当前设备大小
@@ -233,7 +233,7 @@ sudo btrfs filesystem show /dev/nvme0n1p2
 预期类似：
 
 ```text
-devid    1 size 115.24GiB used 114.02GiB path /dev/nvme0n1p2
+devid    1 size <原分区大小> used <已用大小> path /dev/nvme0n1p2
 ```
 
 ### 3. 扩展第二个分区到磁盘末尾
@@ -255,7 +255,7 @@ sudo parted /dev/nvme0n1 unit GiB print
 lsblk -o NAME,SIZE,TYPE,FSTYPE,UUID,MOUNTPOINT /dev/nvme0n1
 ```
 
-预期 `nvme0n1p2` 从约 `115 GiB` 扩展到约 `234 GiB`。
+预期 `nvme0n1p2` 从原分区大小扩展到接近整块 NVMe 的容量。
 
 ### 6. 挂载 Btrfs 顶层子卷
 
@@ -294,12 +294,12 @@ df -hT /mnt/nvme-root
 实际结果类似：
 
 ```text
-devid    1 size 234.47GiB used 114.02GiB path /dev/nvme0n1p2
+devid    1 size <扩容后大小> used <已用大小> path /dev/nvme0n1p2
 ```
 
 ```text
 Filesystem     Type   Size  Used Avail Use% Mounted on
-/dev/nvme0n1p2 btrfs  235G   91G  142G  40% /mnt/nvme-root
+/dev/nvme0n1p2 btrfs  <总容量> <已用> <可用> <使用率> /mnt/nvme-root
 ```
 
 ### 9. 卸载并重启
@@ -338,7 +338,7 @@ sudo btrfs filesystem show /
 /boot  /dev/nvme0n1p1
 ```
 
-根文件系统容量应显示为约 `235G`，可用空间约 `142G`。
+根文件系统容量应显示为接近整块 NVMe 的容量，可用空间相应增加。
 
 再确认旧 SATA 已被识别为新的 ext4 盘：
 
@@ -365,7 +365,7 @@ sudo cp -a /etc/fstab /etc/fstab.bak.$(date +%Y%m%d%H%M%S)
 ### 3. 写入挂载规则
 
 ```bash
-echo 'UUID=3fbc6676-7cb0-493e-aac0-fe0504bb2cd3 /mnt/sata-data ext4 defaults,noatime,nofail,x-systemd.device-timeout=10 0 2' | sudo tee -a /etc/fstab
+echo 'UUID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx /mnt/sata-data ext4 defaults,noatime,nofail,x-systemd.device-timeout=10 0 2' | sudo tee -a /etc/fstab
 ```
 
 字段说明：
