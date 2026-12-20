@@ -8,6 +8,7 @@
 | [`fonts/`](fonts/) | `install.sh` 一行命令引导器 + `apply-fonts.sh`：一键配置 fontconfig / KDE / GTK 的 Noto 字体方案，含中日韩分派与符号回退 |
 | [`fluxdown/`](fluxdown/) | FluxDown 下载管理器的安装指引：AUR 一行命令、便携 tar.gz 手动安装、依赖清单 |
 | [`decky-loader/`](decky-loader/) | `decky-loader-update`：自动检查并更新 Decky Loader（Steam 的 `plugin_loader`），FluxDown 下载、校验 size + sha256、失败自动回滚 |
+| [`cachyos-sata-format-nvme-expand.md`](cachyos-sata-format-nvme-expand.md) | 整盘迁移后的收尾操作记录：旧 SATA 格式化为 ext4 数据盘、NVMe 分区与 Btrfs 扩容、`nofail` 自动挂载 |
 
 ---
 
@@ -228,6 +229,20 @@ decky-loader-update             # 检查更新并安装
 ```
 
 完整用法、参数、环境变量、备份与回滚说明见 [`decky-loader/README.md`](decky-loader/README.md)。
+
+---
+
+## cachyos-sata-format-nvme-expand.md —— SATA 格式化与 NVMe 扩容记录
+
+系统从旧 SATA SSD 整盘克隆到 NVMe 后的收尾操作记录，覆盖：
+
+- 在 Live USB 中识别磁盘，按型号、容量、序列号核对设备名（克隆后 UUID / PARTUUID 相同）；
+- 将旧 SATA 格式化为 ext4 数据盘（`wipefs`、`parted`、`mkfs.ext4`）；
+- 扩展 NVMe GPT 分区并将尾部未分配空间扩进 Btrfs；
+- 验证启动，并在 `fstab` 中为旧 SATA 配置 `nofail` 自动挂载；
+- 安全移除旧 SATA 的步骤与常见问题。
+
+完整步骤见 [`cachyos-sata-format-nvme-expand.md`](cachyos-sata-format-nvme-expand.md)。
 
 ---
 
